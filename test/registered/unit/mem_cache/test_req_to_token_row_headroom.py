@@ -20,7 +20,12 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 _DECODE_CONFIGS = [
     (None, None, None, None),
     ("EAGLE", 3, 1, 4),
+    ("EAGLE", 3, 1, 9),
+    ("EAGLE3", 3, 1, 9),
     ("EAGLE", 5, 8, 64),
+    ("DFLASH", 1, 1, 9),
+    ("DSPARK", 1, 1, 9),
+    ("NGRAM", 9, 1, 9),
     ("NGRAM", 1, 8, 16),
     ("UNO", 1, 1, 8),
 ]
@@ -34,7 +39,7 @@ class TestRowHoldsDecodeAllocation(CustomTestCase):
 
     def test_decode_allocation_fits_the_row(self):
         for algorithm, steps, topk, draft in _DECODE_CONFIGS:
-            for page_size in (1, 16, 64):
+            for page_size in (1, 16, 64, 128):
                 with (
                     self.subTest(
                         algorithm=algorithm,
@@ -64,9 +69,35 @@ class TestRowHoldsDecodeAllocation(CustomTestCase):
                     ]
                     _, target_lens, _ = decode_alloc_targets(reqs, page_size=page_size)
                     for context_len, target_len in zip(context_lens, target_lens):
+                        if draft is not None:
+                            self.assertGreaterEqual(target_len, context_len + 2 * draft)
+                        self.assertEqual(target_len % page_size, 0)
                         self.assertLessEqual(
                             target_len, get_req_to_token_row_width(context_len)
                         )
+
+    def test_partial_commit_reuses_the_wide_allocation(self):
+        # 102 + 8 committed drafts + two 9-token windows fill the page.
+        # Only the last row crosses the boundary with its bonus token.
+        with (
+            get_spec().override(
+                speculative_algorithm="EAGLE3",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=9,
+            ),
+            get_schedule().override(page_size=128),
+        ):
+            reqs = [
+                SimpleNamespace(
+                    kv=SimpleNamespace(kv_committed_len=102 + n, kv_allocated_len=128)
+                )
+                for n in (1, 8, 9)
+            ]
+            current, targets, needed = decode_alloc_targets(reqs, page_size=128)
+            self.assertEqual(current, [128, 128, 128])
+            self.assertEqual(targets, [128, 128, 256])
+            self.assertEqual(needed, 128)
 
 
 class TestSpecDecodeAllocationRowGuard(CustomTestCase):
