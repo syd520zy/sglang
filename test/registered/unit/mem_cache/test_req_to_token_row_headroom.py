@@ -19,7 +19,12 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 # (algorithm, num_steps, topk, num_draft_tokens)
 _SPEC_CONFIGS = [
     ("EAGLE", 3, 1, 4),
+    ("EAGLE", 3, 1, 9),
+    ("EAGLE3", 3, 1, 9),
     ("EAGLE", 5, 8, 64),
+    ("DFLASH", 1, 1, 9),
+    ("DSPARK", 1, 1, 9),
+    ("NGRAM", 9, 1, 9),
     ("NGRAM", 1, 8, 16),
     ("UNO", 1, 1, 8),
 ]
@@ -33,7 +38,7 @@ class TestRowHoldsDecodeAllocation(CustomTestCase):
 
     def test_spec_decode_allocation_fits_the_row(self):
         for algorithm, steps, topk, draft in _SPEC_CONFIGS:
-            for page_size in (1, 16, 64):
+            for page_size in (1, 16, 64, 128):
                 with (
                     self.subTest(
                         algorithm=algorithm,
@@ -64,7 +69,34 @@ class TestRowHoldsDecodeAllocation(CustomTestCase):
                     ]
                     _, nxt_kv_lens, _ = decode_alloc_lens(reqs, page_size=page_size)
                     for context_len, nxt_kv_len in zip(context_lens, nxt_kv_lens):
+                        # Two overlapping verify windows must fit even when the
+                        # chain is longer than the number of model draft steps.
+                        self.assertGreaterEqual(nxt_kv_len, context_len + 2 * draft)
+                        self.assertEqual(nxt_kv_len % page_size, 0)
                         self.assertLessEqual(nxt_kv_len, context_len + headroom)
+
+    def test_partial_commit_reuses_the_wide_allocation(self):
+        # 102 + 8 committed drafts + two 9-token windows fill the page.
+        # The bonus token from a full match pushes only the last row over.
+        with (
+            get_spec().override(
+                speculative_algorithm="EAGLE3",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=9,
+            ),
+            get_schedule().override(page_size=128),
+        ):
+            reqs = [
+                SimpleNamespace(
+                    kv=SimpleNamespace(kv_committed_len=102 + n, kv_allocated_len=128)
+                )
+                for n in (1, 8, 9)
+            ]
+            current, next_lens, needed = decode_alloc_lens(reqs, page_size=128)
+            self.assertEqual(current, [128, 128, 128])
+            self.assertEqual(next_lens, [128, 128, 256])
+            self.assertEqual(needed, 128)
 
 
 class TestSpecDecodeAllocationRowGuard(CustomTestCase):

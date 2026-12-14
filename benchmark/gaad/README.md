@@ -1,0 +1,282 @@
+# GaaD baselines and verification (SGLang #57870)
+
+Use a dedicated Linux CUDA instance and the same checkout for the client and server.
+This captures existing XGrammar, MTP and EAGLE3 behavior before the shared GaaD
+planner is available. It cannot establish a GaaD speedup yet. See the
+[integration notes](integration.md) for the worker and scheduler dependencies.
+
+## Environment
+
+Run from the fork root in both terminals. Use an environment with this checkout's
+SGLang dependencies, requests and jsonschema. Set the actual local weight paths.
+The two target models need separate plain baselines.
+
+```bash
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+export MTP_MODEL=/models/Qwen3.5-0.8B
+export EAGLE_TARGET=/models/Qwen3-8B
+export EAGLE_DRAFT=/models/Qwen3-8B-EAGLE3
+export RUNS=/workspace/gaad-results/trial-01
+```
+
+In the client terminal, use a fresh directory for each trial. The version and
+GPU records belong with the results. Confirm that the printed import path points
+to the fork. The MTP checkpoint must include its draft weights and the EAGLE3
+checkpoint must match the target.
+
+```bash
+set -euo pipefail
+mkdir -p "$(dirname "$RUNS")"
+mkdir "$RUNS"
+git rev-parse HEAD > "$RUNS/revision.txt"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv > "$RUNS/gpu.csv"
+python -c 'import sglang, torch, requests, jsonschema, xgrammar; print(sglang.__file__, torch.__version__, torch.version.cuda); assert torch.cuda.is_available()'
+python -m pip list | grep -Ei '^(torch|triton|sglang|sgl-kernel|xgrammar|transformers) ' > "$RUNS/packages.txt"
+python -m sglang.benchmark.serving --help > "$RUNS/serving-help.txt"
+```
+
+## Check the device path before loading weights
+
+Run the allocator test in the Linux environment and the device test on CUDA.
+The last command is optional on a single-GPU rental. Repeat the device checks
+on each Ascend system after the CUDA baselines.
+
+```bash
+python test/registered/unit/mem_cache/test_req_to_token_row_headroom.py -v
+python test/manual/spec/test_gaad_verify.py -v
+torchrun --standalone --nproc-per-node=2 test/manual/spec/test_gaad_verify.py -v
+```
+
+The allocator test injects capacities after argument resolution. The device
+test uses synthetic candidates and logits, real tree construction, XGrammar
+masking and greedy verification. Widths 4 and 9 include the root. The test
+passes each chain's actual depth to the tree builder. It checks a full match,
+first and middle mismatches, short and empty rows with matching padding, early
+EOS and an unconstrained row. On CUDA it checks both the generic tree and
+the fused chain builder and verifier against the same expected tokens, bonus,
+draft-extend and recurrent-state indices. A partial match is followed by
+another grammar traversal from the committed bonus. Compare tree masks against
+the DFlash and DSpark linear-chain construction and, on CUDA, NGRAM host links.
+The tie check uses synthetic scores for two Qwen3.5 vocabulary IDs, including a
+higher-scoring masked token. Two ranks compare candidate IDs, valid lengths,
+packed masks, target argmax, accept lengths, indices and tokens. These checks do
+not run attention, write KV or exercise a planner.
+
+## Start one server at a time
+
+In the server terminal, define these arrays. Keep TP, decoding settings and
+whitespace policy identical within each comparison. For compact JSON, add
+`--constrained-json-disable-any-whitespace` to `common` and start a new trial.
+
+```bash
+common=(--host 127.0.0.1 --port 30000 --grammar-backend xgrammar
+        --random-seed 1 --disable-radix-cache --enable-metrics)
+common+=(--tp-size 1 --dtype bfloat16 --context-length 2048 --max-running-requests 16
+         --chunked-prefill-size 1024 --disable-decode-cuda-graph --disable-prefill-cuda-graph)
+chain=(--speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
+```
+
+Run one of these commands, wait for readiness, then run its matching client command.
+Stop the server with Ctrl+C before switching configurations.
+
+```bash
+# mtp-plain
+python -m sglang.launch_server --model-path "$MTP_MODEL" --tool-call-parser qwen3_coder "${common[@]}"
+
+# mtp
+python -m sglang.launch_server --model-path "$MTP_MODEL" --tool-call-parser qwen3_coder "${common[@]}" \
+  --speculative-algorithm NEXTN --speculative-draft-model-path "$MTP_MODEL" "${chain[@]}"
+
+# eagle3-plain
+python -m sglang.launch_server --model-path "$EAGLE_TARGET" --tool-call-parser qwen "${common[@]}"
+
+# eagle3
+python -m sglang.launch_server --model-path "$EAGLE_TARGET" --tool-call-parser qwen "${common[@]}" \
+  --speculative-algorithm EAGLE3 --speculative-draft-model-path "$EAGLE_DRAFT" "${chain[@]}"
+```
+
+## Check tokens and measure performance
+
+Define the client function once. It first checks 64 JSON Schema requests with
+arrays, adjacent object boundaries and multilingual strings, plus 8 required
+weather tool calls. The client never executes a tool. It saves the exact prompts,
+server settings, raw input and output IDs, finish reasons, verify counts and
+accept lengths in `greedy.json`. A failed comparison leaves that file for diagnosis.
+A difference is reported at a zero-based request and token index. A missing tail
+appears as `None`. Investigate baseline discrepancies before attributing changes
+to the planner.
+
+The performance pass uses only the 64 JSON requests. This fork's streaming
+client detects the first token from content or reasoning text. A pure tool-call
+delta would distort TTFT and TPOT. Streaming usage is requested so that the
+denominator comes from completion token counts. For the eight serial tool
+requests the summary reports the mean of server-side TPOT values separately,
+using `1000 * (e2e_latency - first_token_latency) / (completion_tokens - 1)`
+in ms. These are diagnostics from the correctness pass, including cold requests.
+
+```bash
+measure_gaad_baseline() {
+    local out="$RUNS/$1" mode="$2" model="$3" concurrency
+    shift 3
+    python benchmark/gaad/check_greedy.py --expect "$mode" --out "$out" "$@" || return 1
+    for concurrency in 1 16; do
+        python -m sglang.benchmark.serving --backend sglang-oai-chat \
+            --base-url http://127.0.0.1:30000 --model "$model" \
+            --dataset-name openai --dataset-path "$out/json-schema.jsonl" \
+            --num-prompts 64 --warmup-requests 2 --disable-ignore-eos \
+            --max-concurrency "$concurrency" --output-details \
+            --output-file "$out/c$concurrency.jsonl" || return 1
+    done
+    python benchmark/gaad/summarize.py "$out"
+}
+```
+
+Invoke only the line for the running server. Each plain run comes before its
+speculative counterpart.
+
+```bash
+measure_gaad_baseline mtp-plain plain "$MTP_MODEL"
+measure_gaad_baseline mtp mtp "$MTP_MODEL" --reference "$RUNS/mtp-plain/greedy.json"
+measure_gaad_baseline eagle3-plain plain "$EAGLE_TARGET"
+measure_gaad_baseline eagle3 eagle3 "$EAGLE_TARGET" --reference "$RUNS/eagle3-plain/greedy.json"
+```
+
+Require 64 completed performance requests, no request errors, positive TTFTs and
+nonzero output lengths. Compare `output_throughput` (tokens/s), `request_throughput`
+(requests/s), `mean_tpot_ms` and `p99_tpot_ms` at equal concurrency. Repeat with
+fresh run directories and report the median of at least three trials for speed
+claims. Keep results local as serving reports can contain server paths and arguments.
+
+```bash
+# Same weights, configuration and hardware for all three trials.
+python benchmark/gaad/summarize.py /workspace/gaad-results/trial-{01,02,03}/mtp \
+    --references /workspace/gaad-results/trial-{01,02,03}/mtp-plain
+```
+
+Pair directories in trial order. The script checks server settings, trial token
+parity, response schemas, timings, token counts and errors. Each pair must match
+on streaming text and usage counts in both concurrency groups. It reports median
+metrics and the median of per-pair percentage changes. Without `--references`,
+the report contains standalone metrics only. A length of 256
+can also mean the client fell back to the requested limit without usage data.
+Reject that run. Keep failed comparisons for diagnosis and exclude them from
+performance claims.
+
+## Precision control
+
+Run the ordinary BF16 pair first. A Qwen3.5-0.8B MTP baseline showed a mismatch
+on JSON request 9, output index 28. The plain run emitted 上海 (98817), while
+MTP chose Sh (1948) at a score tie. Keep the failed capture. For an independent
+control, add `common+=(--enable-fp32-lm-head)` in the server terminal, use a
+fresh `RUNS` directory and rerun **both** plain and speculative services. The
+rest of the model stays in BF16. Never replace a failing pair with this control.
+The comparator requires explicit LM head precision in both captures. Older
+captures without this field remain diagnostic evidence and should be reviewed
+alongside their recorded launch arguments.
+
+## Additional algorithm baselines
+
+Use one supported target, matching draft checkpoint and tool parser per pair.
+Set `TARGET` and `mode` in both terminals. Set `PARSER` in the server terminal
+and set `DRAFT` for the block models. Use the CUDA `common` array above.
+
+```bash
+export SGLANG_RAGGED_VERIFY_MODE=static
+case "$mode" in
+    dflash|dspark)
+        extra=(--speculative-algorithm "${mode^^}" --speculative-draft-model-path "$DRAFT") ;;
+    ngram)
+        extra=(--speculative-algorithm NGRAM --speculative-ngram-match-type BFS
+               --speculative-ngram-min-bfs-breadth 1 --speculative-ngram-max-bfs-breadth 1
+               --speculative-num-draft-tokens 4) ;;
+    *) echo "Set mode to dflash, dspark or ngram" >&2; exit 1 ;;
+esac
+```
+
+Let the block-model hooks infer the width from their draft checkpoints.
+For an explicit width of 9, a compatible DFlash uses
+`--speculative-dflash-block-size 9` and DSpark uses
+`--speculative-dspark-block-size 8`. Do not pass the EAGLE `chain` array.
+The current NGRAM hook excludes Ascend. Use no external NGRAM corpus and restart
+the service before each trial to reset its host trie.
+
+```bash
+# Server terminal, first plain and then candidate in separate processes
+python -m sglang.launch_server --model-path "$TARGET" --tool-call-parser "$PARSER" "${common[@]}"
+python -m sglang.launch_server --model-path "$TARGET" --tool-call-parser "$PARSER" "${common[@]}" "${extra[@]}"
+
+# Client terminal, set mode to dflash, dspark or ngram
+measure_gaad_baseline "$mode-plain" plain "$TARGET"
+measure_gaad_baseline "$mode" "$mode" "$TARGET" --reference "$RUNS/$mode-plain/greedy.json"
+python benchmark/gaad/summarize.py "$RUNS/$mode" --references "$RUNS/$mode-plain"
+```
+
+## TP2 diagnostics and Ascend acceptance
+
+Start a new trial on each of 910B and 910C. Use the matching CANN, torch-npu
+and sgl-kernel-npu environment. Replace the CUDA inventory and availability
+checks with the following commands and record the CANN version from the image.
+
+```bash
+npu-smi info > "$RUNS/npu.txt"
+python -c 'import sglang, torch, torch_npu, xgrammar; print(sglang.__file__, torch.__version__, torch_npu.__version__); assert torch.npu.device_count() >= 2'
+python -c 'from sgl_kernel_npu.operators.speculative import build_tree, verify_tree_greedy; from sgl_kernel_npu.operators.sampler import apply_token_bitmask'
+python -m pip list | grep -Ei '^(torch|torch[-_]npu|sglang|sgl[-_]kernel[-_]npu|xgrammar|transformers) ' > "$RUNS/packages.txt"
+set -o pipefail
+torchrun --standalone --nproc-per-node=2 test/manual/spec/test_gaad_verify.py -v 2>&1 | tee "$RUNS/verify-tp2.log"
+```
+
+Use three draft steps as on CUDA. Redefine `common` in the server terminal.
+For CUDA TP2 diagnostics keep the original CUDA flags with TP set to 2.
+First collect the plain reference with these same TP2 settings. Use the
+ordinary launch commands and client function above for performance.
+
+```bash
+common=(--host 127.0.0.1 --port 30000 --grammar-backend xgrammar --enable-metrics
+        --random-seed 1 --disable-radix-cache --tp-size 2 --device npu
+        --attention-backend ascend --dtype bfloat16 --context-length 2048
+        --max-running-requests 16 --chunked-prefill-size 1024
+        --disable-decode-cuda-graph --disable-prefill-cuda-graph)
+chain=(--speculative-num-steps 3 --speculative-eagle-topk 1
+       --speculative-num-draft-tokens 4 --speculative-attention-mode decode)
+```
+
+For a separate diagnostic run, stop the regular server. Use a fresh trace
+directory. The launcher instruments the eager EAGLE accept path and spec-v2
+result processor in each scheduler process. It adds no rank broadcast. Use
+dense greedy verification with both graphs disabled, a dedicated server with no
+other traffic, no retractions and a single prefill token per request.
+
+```bash
+# Server terminal, one model at a time
+python benchmark/gaad/trace_tp.py serve "$RUNS/eagle3-trace" "${common[@]}" \
+    --model-path "$EAGLE_TARGET" --tool-call-parser qwen --speculative-algorithm EAGLE3 \
+    --speculative-draft-model-path "$EAGLE_DRAFT" "${chain[@]}"
+
+python benchmark/gaad/trace_tp.py serve "$RUNS/mtp-trace" "${common[@]}" \
+    --model-path "$MTP_MODEL" --tool-call-parser qwen3_coder --speculative-algorithm NEXTN \
+    --speculative-draft-model-path "$MTP_MODEL" "${chain[@]}"
+```
+
+```bash
+# Client terminal, set mode to match the diagnostic server
+mode=eagle3
+python benchmark/gaad/check_greedy.py --expect "$mode" --out "$RUNS/$mode-diag" \
+    --reference "$RUNS/$mode-plain/greedy.json"
+python benchmark/gaad/trace_tp.py check "$RUNS/$mode-trace" "$RUNS/$mode-diag/greedy.json"
+```
+
+Repeat with `mode=mtp` on a supported checkpoint. Keep separate references if
+the Ascend model or settings change. The check requires a matching request ID,
+step count, root, complete candidate row, packed mask SHA-256, actual target
+argmax, active accept indices, token run and grammar-retained prefix on both ranks.
+It reconstructs the response through the final stop. A timeout, absent rank,
+missing step or mismatch blocks acceptance. Inspect both logs on failure. The
+trace synchronizes device results and checks the linear path through the bonus.
+It does not compare full logits. A worker that bypasses the eager accept path or
+dense sampler cannot pass this trace. Never time the traced server.
+
+Once GaaD lands, repeat the same workloads with the feature off and on at the
+same revision, comparing each algorithm against its own off run. Check actual
+planner participation separately. A positive `spec_verify_ct` proves speculative
+verification took place, not that grammar tokens were proposed.
