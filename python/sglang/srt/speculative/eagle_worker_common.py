@@ -446,6 +446,7 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    use_gaad: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
@@ -460,6 +461,18 @@ def build_eagle_verify_input(
             num_draft_tokens,
             device,
         )
+
+    # For top-k 1 the parent and score indices are constant. Keep the physical
+    # window and KV allocation intact when replacing the target-vocabulary IDs.
+    staged = None
+    if use_gaad and batch.has_grammar:
+        from sglang.srt.speculative.gaad_adapter import plan_eagle_batch
+
+        plan = plan_eagle_batch(batch, draft_tokens, topk=topk, width=num_draft_tokens)
+        if plan is not None:
+            staged = plan.stage(device=draft_tokens.device)
+            draft_tokens = staged.tokens
+            draft_probs = None
 
     # Write straight into the backend's buffer when it owns one and this batch
     # fits; an eager batch past the captured max_bs falls back to allocating.
@@ -526,6 +539,8 @@ def build_eagle_verify_input(
         retrieve_next_sibling,
         draft_tokens,
     ) = tree_outputs
+    if staged is not None:
+        staged.limit_children(retrieve_next_token)
 
     return EagleVerifyInput(
         draft_token=draft_tokens,

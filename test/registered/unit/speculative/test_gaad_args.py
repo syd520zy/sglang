@@ -1,7 +1,8 @@
-"""Standalone GaaD uses the host verify tree without a corpus or draft model."""
+"""Argument resolution for standalone GaaD and model-assisted grammar drafts."""
 
 import argparse
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -103,6 +104,68 @@ class TestGaaDArgs(CustomTestCase):
                 self.assertRaisesRegex(ValueError, error),
             ):
                 self.resolve(**overrides)
+
+
+class TestModelGrammarDraftArgs(CustomTestCase):
+    def test_opt_in_flag(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for enabled in (False, True):
+            argv = ["--model-path=dummy", "--speculative-algorithm=EAGLE3"]
+            if enabled:
+                argv.append("--speculative-gaad")
+            args = ServerArgs.from_cli_args(parser.parse_args(argv))
+            self.assertIs(args.speculative_gaad, enabled)
+
+    def resolve(self, **overrides):
+        settings = dict(
+            model_path="dummy",
+            device="cuda",
+            speculative_algorithm="NEXTN",
+            speculative_gaad=True,
+            speculative_eagle_topk=1,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+        )
+        args = ServerArgs(**(settings | overrides))
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+        )
+        handle_speculative_decoding(args)
+        return args
+
+    def test_preserve_model_worker_and_width(self):
+        for algorithm, expected in (("NEXTN", "EAGLE"), ("EAGLE3", "EAGLE3")):
+            with self.subTest(algorithm=algorithm):
+                args = self.resolve(speculative_algorithm=algorithm)
+                self.assertEqual(
+                    resolution_result(args, "speculative_algorithm"), expected
+                )
+                self.assertEqual(
+                    resolution_result(args, "speculative_num_draft_tokens"), 4
+                )
+                self.assertTrue(resolution_result(args, "speculative_gaad"))
+
+    def test_incompatible_model_drafts(self):
+        for settings in (
+            dict(speculative_algorithm=None),
+            dict(speculative_algorithm="GAAD"),
+            dict(speculative_algorithm="NGRAM"),
+            dict(device="npu"),
+            dict(tp_size=2),
+            dict(pp_size=2),
+            dict(dp_size=2),
+            dict(grammar_backend="outlines"),
+            dict(speculative_eagle_topk=2),
+            dict(speculative_adaptive=True),
+            dict(speculative_use_rejection_sampling=True),
+            dict(speculative_use_block_verification=True),
+        ):
+            with (
+                self.subTest(settings=settings),
+                self.assertRaisesRegex(ValueError, "--speculative-gaad"),
+            ):
+                self.resolve(**settings)
 
 
 if __name__ == "__main__":

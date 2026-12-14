@@ -30,13 +30,14 @@ from sglang.srt.speculative.eagle_utils import (
     _verify_outputs,
     build_tree_kernel_efficient,
 )
-from sglang.srt.speculative.gaad_adapter import plan_linear_drafts
+from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
+from sglang.srt.speculative.gaad_adapter import plan_eagle_batch
 from sglang.srt.utils.device import async_h2d, is_npu
 from sglang.test.test_utils import CustomTestCase
 
 ROOT, WRONG, EOS = 1, 2, 255
 # Exercise both sides of packed int32 mask boundaries.
-LETTERS = [31, 32, 63, 64, 95, 96, 127, 128, 159]
+LETTERS = [31, 32, 0, 63, 64, 95, 96, 127, 128]
 VOCAB_SIZE = 256
 
 
@@ -90,38 +91,55 @@ class TestGrammarVerify(CustomTestCase):
     def check_planner(self, width):
         device = self.device
         grammars = [make_grammar(self.full) for _ in range(3)]
-        model = [[LETTERS[0], WRONG, WRONG]] * 3 + [LETTERS[:3]]
+        depth = width - 1
+        model = [[LETTERS[0]] + [WRONG] * (depth - 1)] * 3 + [LETTERS[:depth]]
         draft = async_h2d(model, dtype=torch.int64, device=device)
-        plan = plan_linear_drafts(
-            draft_tokens=draft,
-            topk=1,
-            all_greedy=True,
-            matchers=[g.matcher for g in grammars] + [None],
-            remaining_tokens=[16, 3, 1, 16],
-            vocab_size=VOCAB_SIZE,
-            width=width,
-        )
-        staged = plan.stage(device=device, pad_token=LETTERS[2])
-        self.check_ranks("planner candidates", staged.tokens)
-        self.check_ranks("planner lengths", staged.valid_lens)
-        self.assertEqual(staged.valid_lens.tolist(), [width - 1, 2, 0, 3])
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
-            sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
+            has_grammar=True,
+            reqs=[
+                SimpleNamespace(
+                    output_ids=[ROOT], sampling_params=SimpleNamespace(max_new_tokens=n)
+                )
+                for n in (17, 4, 2, 5)
+            ],
+            sampling_info=SimpleNamespace(
+                facts=SimpleNamespace(all_greedy=True),
+                grammars=grammars + [None],
+                vocab_size=VOCAB_SIZE,
+            ),
             seq_lens=torch.tensor([1, 15, 16, 127], device=device),
             seq_lens_sum=159,
         )
+        plan = plan_eagle_batch(batch, draft, topk=1, width=width)
+        staged = plan.stage(device=device)
+        self.check_ranks("planner candidates", staged.tokens)
+        self.check_ranks("planner lengths", staged.valid_lens)
+        self.assertEqual(staged.valid_lens.tolist(), [depth, 2, 0, 3])
         runner = SimpleNamespace(attn_backend=SimpleNamespace(verify_mask=None))
-        verify = staged.build_verify_input(
+        columns = torch.arange(depth, device=device).repeat(4, 1)
+        kwargs = dict(
             batch=batch,
             draft_input=EagleDraftInput(
                 bonus_tokens=torch.full((4,), ROOT, device=device)
             ),
+            parent_list=columns - 1,
+            top_scores_index=columns,
+            draft_tokens=draft,
+            draft_probs=None,
             target_worker=SimpleNamespace(model_runner=runner),
+            topk=1,
+            num_steps=depth,
+            num_draft_tokens=width,
             tree_mask_mode=TreeMaskMode.FULL_MASK,
+            device=str(device),
         )
+        original = build_eagle_verify_input(**kwargs)
+        torch.testing.assert_close(original.draft_token.view(4, width)[:, 1:], draft)
+        verify = build_eagle_verify_input(**kwargs, use_gaad=True)
         self.assertEqual(verify.max_tree_depth, width)
         candidates = verify.draft_token.view(4, width)
+        torch.testing.assert_close(candidates[:, 1:], staged.tokens)
         self.assertEqual(candidates[1, 3].item(), LETTERS[2])
         tree = HostVerifyTree.from_device(
             verify.retrieve_next_token, verify.retrieve_next_sibling, candidates

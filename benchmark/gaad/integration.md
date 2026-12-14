@@ -2,30 +2,28 @@
 
 Scope for [#57870](https://github.com/sgl-project/sglang/issues/57870) at
 `78d3f78f3f` with [T1](https://github.com/sgl-project/sglang/pull/57976)
-at `a9bfbcee5c`. The adapter is exercised by the [standalone checks](README.md).
-No server flag or worker call site is enabled. Start with greedy top-k 1,
-XGrammar JSON Schema and required tool calls using the full target LM head.
+at `a9bfbcee5c` and standalone T2 at `8d74860c42`. The [test guide](README.md)
+covers the original baselines and opt-in mixed drafts.
 
-## What the shared components must provide
+## Current integration
 
-- `speculative/gaad_adapter.py::plan_linear_drafts` accepts target-vocabulary
-  proposals without the committed root. Non-greedy, branching and wholly
-  ineligible batches bypass the transfer. Within a mixed batch a missing
-  matcher preserves the budgeted model prefix. An empty T1 plan verifies
-  only the root. T1 marks forced positions even when the model agrees.
-  `count_grammar_accept` excludes the target bonus from accepted draft counts.
-- T2 must expose the committed prefix before planning. Under overlap,
-  `sampling/sampling_pipeline.py::VerifyStep.adjust` can call the barrier
-  after the target launch. That is too late for the planner. Reuse
-  `Scheduler._sampling_barrier` and the memoized `resolve_output_ids` for
-  both prefill and decode. Preserve pending IDs for custom processors,
-  check iteration IDs after retraction, and remove finished requests.
-  Pass XGrammar matchers at their committed state. T1 forks a matcher
-  when validating a model token. A fresh grammar would lose the prefix.
-- Agree on the maximum verification width, per-row validity and behavior at
-  context limits, EOS, retraction and mixed batches before enabling the worker.
-  Publish the capacity before KV allocation and graph capture. Without this
-  contract an adapter cannot safely widen the chain at verify time.
+- The `--speculative-gaad` flag retains the NEXTN/EAGLE or EAGLE3 worker.
+  CUDA TP1, fixed steps, top-k 1 and XGrammar are the initial scope.
+  Rejection sampling, simulated acceptance and block verification are excluded.
+  Leave the flag off for other configurations.
+- `ScheduleBatch.grammar_needs_sync` requests early retirement of a grammar
+  batch before the next model draft. The usual sampling barrier in
+  `VerifyStep.adjust` runs after the target launch, too late for planning.
+  The result processor remains the owner of grammar advancement.
+- `speculative/gaad_adapter.py::plan_eagle_batch` uses the launch-ordered
+  matchers and remaining budgets. Non-greedy and wholly ineligible batches
+  bypass the transfer. Within a mixed batch an ineligible row keeps its
+  budgeted model prefix. A zero-length plan verifies only the root.
+  T1 forks the matcher when validating a model token.
+- The target still verifies all reachable proposals. T1 marks forced
+  positions even when the model agrees. The per-batch debug log reports
+  these proposals before verification. The host helper
+  `count_grammar_accept` excludes the target bonus.
 
 ## MTP and EAGLE3
 
@@ -37,17 +35,15 @@ At most L drafts can match. The accepted run includes one target bonus.
 1. Resolve the algorithm in `arg_groups/speculative_hook.py`. Ordinary NEXTN
    uses the EAGLE path. Top-k 1 currently forces D = M + 1. Passing M = 3 and
    D = 9 on the command line logs a warning and resets the width to 4.
-   Keep M = 3 for model buffers and draft graphs. Use D for verify and extend.
-2. In `speculative/eagle_worker_v2.py` and `multi_layer_eagle_worker_v2.py`,
-   take proposals after target-ID mapping and before
-   `eagle_worker_common.build_eagle_verify_input`. Replace the chain and
-   rebuild parent and selected indices together. A depth D − 1 chain uses
-   parents −1 through D − 3 and selected indices 0 through D − 2 for D > 2.
-   Do not reuse a model-only mask, positions or retrieval links.
-   The CUDA `QLEN_ONLY` shortcut also writes cache locations and optional
-   mRoPE positions. It checks D = M + 1 and the shape of the draft tensor.
-   `DeviceDraft.build_verify_input` passes the actual depth D − 1 to the
-   shared builder. Only call it once the backend has reserved width D.
+   Independent model and target widths require additional KV, graph and
+   draft-extend support. A width-nine operator test exercises the verifier
+   in isolation.
+2. Both `speculative/eagle_worker_v2.py` and `multi_layer_eagle_worker_v2.py`
+   pass target-vocabulary IDs to `eagle_worker_common.build_eagle_verify_input`.
+   With top-k 1, the parent and selected indices are independent of token
+   values. Stage the merged IDs before constructing the tree and preserve
+   the original allocation and iteration IDs. The CUDA `QLEN_ONLY` path
+   also writes cache locations and optional mRoPE positions.
 3. `eagle_info.EagleVerifyInput.max_tree_depth` is currently M + 1.
    `eagle_utils._verify_outputs` sizes accept indices by that depth. A full
    eight-draft match needs nine indices including the bonus. Keep the physical

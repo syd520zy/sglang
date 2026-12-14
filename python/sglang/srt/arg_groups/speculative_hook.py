@@ -230,6 +230,32 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_gaad:
+        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+            raise ValueError("--speculative-gaad requires NEXTN, EAGLE or EAGLE3.")
+        if cfg.device != "cuda" or get_platform().is_hip:
+            raise ValueError("--speculative-gaad currently requires CUDA.")
+        if cfg.grammar_backend not in (None, "xgrammar"):
+            raise ValueError("--speculative-gaad requires XGrammar.")
+        if (
+            cfg.tp_size != 1
+            or cfg.pp_size != 1
+            or cfg.dp_size != 1
+            or attn_dp_enabled_of(cfg)
+            or cfg.disaggregation_mode != "null"
+        ):
+            raise ValueError("--speculative-gaad requires a single CUDA worker.")
+        if (
+            cfg.speculative_adaptive
+            or cfg.speculative_use_rejection_sampling
+            or cfg.speculative_use_block_verification
+            or float(envs.SGLANG_SIMULATE_ACC_LEN.get()) > 0
+        ):
+            raise ValueError(
+                "--speculative-gaad requires fixed steps and greedy tree verification "
+                "without simulated acceptance."
+            )
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
@@ -1589,6 +1615,9 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             speculative_eagle_topk=topk,
             speculative_num_draft_tokens=draft_tokens,
         )
+
+    if cfg.speculative_gaad and cfg.speculative_eagle_topk != 1:
+        raise ValueError("--speculative-gaad requires --speculative-eagle-topk 1.")
 
     if cfg.speculative_eagle_topk > 1 and getattr(
         model_config_of(server_args).hf_config, "dsa_draft_attends_to_own_chain", False

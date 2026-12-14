@@ -1,9 +1,8 @@
 # GaaD baselines and verification (SGLang #57870)
 
 Use a dedicated Linux CUDA instance and the same checkout for the client and server.
-The standalone checks below exercise T1 and the linear MTP/EAGLE3 adapter.
-The server commands still measure the existing speculative baseline. T2 must
-supply scheduling and state management before measuring GaaD speedup. See the
+The standalone checks exercise T1, T2 and the linear MTP/EAGLE3 adapter.
+Collect the original baselines before enabling the model-assisted GaaD flag. See the
 [integration notes](integration.md) for the worker and scheduler dependencies.
 
 ## Environment
@@ -45,6 +44,8 @@ need a fresh dependency check before running T1.
 python -c 'from importlib.metadata import version; from xgrammar import GrammarMatcher; assert version("xgrammar") == "0.2.9"; assert all(hasattr(GrammarMatcher, name) for name in ("fork", "find_jump_forward_tokens"))'
 python test/registered/unit/speculative/test_gaad_planner.py -v
 python test/registered/unit/speculative/test_gaad_adapter.py -v
+python test/registered/unit/speculative/test_gaad_args.py -v
+python test/registered/unit/speculative/test_gaad_worker.py -v
 python benchmark/gaad/bench_planner.py --device cpu > "$RUNS/planner-cpu.jsonl"
 python benchmark/gaad/bench_planner.py --device cuda --batch-sizes 1 8 32 \
     --model-steps 3 5 7 --widths 4 9 --iterations 200 > "$RUNS/planner-cuda.jsonl"
@@ -194,6 +195,29 @@ can also mean the client fell back to the requested limit without usage data.
 Reject that run. Keep failed comparisons for diagnosis and exclude them from
 performance claims.
 
+## Compare mixed drafts against the same model drafter
+
+On CUDA TP1, restart each speculative server above with `--speculative-gaad`
+added to its command. Keep the same model, precision, whitespace policy,
+three model steps and width four. Use the same graph-off flags for both runs.
+The algorithm stays NEXTN/EAGLE or EAGLE3. Standalone
+`--speculative-algorithm GAAD` uses no draft model.
+
+```bash
+# Client terminal with the corresponding mixed-draft server running
+measure_gaad_baseline mtp-gaad mtp-gaad "$MTP_MODEL" --reference "$RUNS/mtp/greedy.json"
+measure_gaad_baseline eagle3-gaad eagle3-gaad "$EAGLE_TARGET" --reference "$RUNS/eagle3/greedy.json"
+
+python benchmark/gaad/summarize.py "$RUNS/mtp-gaad" --references "$RUNS/mtp"
+python benchmark/gaad/summarize.py "$RUNS/eagle3-gaad" --references "$RUNS/eagle3"
+```
+
+Check a separate diagnostic launch with `--log-level debug` for
+`GaaD model draft batch` records with positive `grammar` counts. This counts
+forced proposals including those the model also predicted. Verification counts
+alone cannot establish planner participation. Recheck greedy parity with the
+plain target and investigate stream differences even if the schemas pass.
+
 ## Precision control
 
 Run the ordinary BF16 pair first. A Qwen3.5-0.8B MTP baseline showed a mismatch
@@ -308,7 +332,5 @@ trace synchronizes device results and checks the linear path through the bonus.
 It does not compare full logits. A worker that bypasses the eager accept path or
 dense sampler cannot pass this trace. Never time the traced server.
 
-Once GaaD lands, repeat the same workloads with the feature off and on at the
-same revision, comparing each algorithm against its own off run. Check actual
-planner participation separately. A positive `spec_verify_ct` proves speculative
-verification took place, not that grammar tokens were proposed.
+The TP2 diagnostic currently covers the original model draft paths only.
+The mixed-draft flag requires CUDA TP1.

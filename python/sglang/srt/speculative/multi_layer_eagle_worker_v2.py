@@ -490,6 +490,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             draft_tokens,
             draft_input.draft_probs,
             target_worker=self.target_worker,
+            use_gaad=get_spec().speculative_gaad,
             topk=self.topk,
             num_steps=self.speculative_num_steps,
             num_draft_tokens=self.speculative_num_draft_tokens,

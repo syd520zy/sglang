@@ -12,7 +12,9 @@ from jsonschema import validate
 ALGORITHMS = {
     "plain": (None,),
     "mtp": ("NEXTN", "EAGLE"),
+    "mtp-gaad": ("NEXTN", "EAGLE"),
     "eagle3": ("EAGLE3",),
+    "eagle3-gaad": ("EAGLE3",),
     "dflash": ("DFLASH",),
     "dspark": ("DSPARK",),
     "ngram": ("NGRAM",),
@@ -200,6 +202,10 @@ def check_server(info, expect):
         raise ValueError(
             f"Unexpected speculative algorithm: {info['speculative_algorithm']}"
         )
+    hybrid = expect.endswith("-gaad")
+    if info.get("speculative_gaad", False) is not hybrid:
+        raise ValueError(f"Unexpected --speculative-gaad setting for {expect}")
+    expect = expect.removesuffix("-gaad")
     if expect == "plain":
         return
     if info["speculative_eagle_topk"] != 1:
@@ -241,6 +247,8 @@ def check_settings(reference, candidate):
     keys = TARGET_SETTINGS
     if left["speculative_algorithm"] is not None:
         keys += SPEC_SETTINGS
+    if left.get("speculative_gaad") and not right.get("speculative_gaad"):
+        raise ValueError("Use the model-only baseline as the reference")
     for key in keys:
         if left.get(key) != right.get(key):
             raise ValueError(f"Server settings differ for {key}")
@@ -301,6 +309,7 @@ def main():
         info = response.json()
         check_server(info, args.expect)
         server = {key: info.get(key) for key in TARGET_SETTINGS + SPEC_SETTINGS}
+        server["speculative_gaad"] = info.get("speculative_gaad")
         run = {"server": server, "requests": workload, "results": []}
         if reference is not None:
             check_settings(reference, run)

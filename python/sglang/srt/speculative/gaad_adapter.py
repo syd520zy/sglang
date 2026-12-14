@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -14,10 +15,10 @@ from sglang.srt.utils.device import async_d2h, async_h2d
 if TYPE_CHECKING:
     from xgrammar import GrammarMatcher
 
-    from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+    from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.managers.tp_worker import TpModelWorker
-    from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+
+logger = logging.getLogger(__name__)
 
 
 class DraftBatch(msgspec.Struct, frozen=True):
@@ -57,7 +58,7 @@ def plan_draft_rows(
     vocab_size: int,
     width: int,
 ) -> DraftBatch:
-    """Plan active rows after the scheduler's sampling barrier.
+    """Plan active rows after the scheduler commits the previous grammar batch.
 
     None preserves an ineligible row's budgeted model prefix. An empty plan from a
     matcher verifies only the root. The caller removes finished requests
@@ -132,40 +133,56 @@ class DeviceDraft(msgspec.Struct, frozen=True):
     tokens: torch.Tensor
     valid_lens: torch.Tensor
 
-    def build_verify_input(
-        self,
-        *,
-        batch: ScheduleBatch,
-        draft_input: EagleDraftInput,
-        target_worker: TpModelWorker,
-        tree_mask_mode: TreeMaskMode,
-    ) -> EagleVerifyInput:
-        """Build a greedy chain in an already reserved, fixed-size verify window."""
-        from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
-
-        bs, depth = self.tokens.shape
-        device = self.tokens.device
-        if batch.forward_mode.is_idle() or not batch.sampling_info.facts.all_greedy:
-            raise ValueError("Expected an active greedy batch")
-        if batch.seq_lens.shape != (bs,) or draft_input.bonus_tokens.shape != (bs,):
-            raise ValueError("Expected one sequence length and one root per draft")
-        columns = torch.arange(depth, device=device)
-        verify = build_eagle_verify_input(
-            batch=batch,
-            draft_input=draft_input,
-            parent_list=(columns - 1).repeat(bs, 1),
-            top_scores_index=columns.repeat(bs, 1),
-            draft_tokens=self.tokens,
-            draft_probs=None,
-            target_worker=target_worker,
-            topk=1,
-            num_steps=depth,
-            num_draft_tokens=depth + 1,
-            tree_mask_mode=tree_mask_mode,
-            device=str(device),
-        )
-        # Node zero is the root. Cut the edge after the last real draft so
-        # neither grammar traversal nor greedy tree acceptance can reach padding.
-        children = verify.retrieve_next_token
+    def limit_children(self, children: torch.Tensor) -> None:
+        # The root is node zero. Neither mask traversal nor greedy acceptance
+        # may reach a padding ID, even when it matches the next target token.
         children.masked_fill_(children > self.valid_lens[:, None], -1)
-        return verify
+
+
+def active_matcher(grammar: BaseGrammarObject | None) -> GrammarMatcher | None:
+    from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
+    from sglang.srt.constrained.xgrammar_backend import XGrammarGrammar
+
+    if isinstance(grammar, ReasonerGrammarObject):
+        if not grammar._is_generation():
+            return None
+        grammar = grammar.grammar
+    if (
+        not isinstance(grammar, XGrammarGrammar)
+        or grammar.finished
+        or grammar.is_terminated()
+    ):
+        return None
+    return grammar.matcher
+
+
+def plan_eagle_batch(
+    batch: ScheduleBatch, draft_tokens: torch.Tensor, *, topk: int, width: int
+) -> DraftBatch | None:
+    """Use the launch order and the same committed prefix as standalone GaaD."""
+    info = batch.sampling_info
+    if topk != 1 or not info.facts.all_greedy or not info.grammars:
+        return None
+    remaining = [
+        req.sampling_params.max_new_tokens - len(req.output_ids) for req in batch.reqs
+    ]
+    if any(n <= 0 for n in remaining):
+        return None
+    plan = plan_linear_drafts(
+        draft_tokens=draft_tokens,
+        matchers=[active_matcher(g) for g in info.grammars],
+        remaining_tokens=remaining,
+        vocab_size=info.vocab_size,
+        width=width,
+        topk=topk,
+        all_greedy=info.facts.all_greedy,
+    )
+    if plan is not None and logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "GaaD model draft batch: rows=%d width=%d valid=%d grammar=%d",
+            len(plan.rows),
+            width,
+            sum(len(row.token_ids) for row in plan.rows),
+            sum(sum(row.from_grammar) for row in plan.rows),
+        )
+    return plan

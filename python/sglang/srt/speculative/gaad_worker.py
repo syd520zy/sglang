@@ -7,10 +7,9 @@ import numpy as np
 import torch
 
 from sglang.srt.configs.hybrid_arch import mambaish_config
-from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
-from sglang.srt.constrained.xgrammar_backend import XGrammarGrammar
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.gaad_adapter import active_matcher
 from sglang.srt.speculative.gaad_planner import plan_grammar_draft
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.ngram_worker import NGRAMWorker
@@ -181,16 +180,12 @@ class GaaDWorker(NGRAMWorker):
             if not info.facts.all_greedy or not info.grammars:
                 continue
 
-            grammar = info.grammars[i]
-            if isinstance(grammar, ReasonerGrammarObject):
-                if not grammar._is_generation():
-                    continue
-                grammar = grammar.grammar
-            if not isinstance(grammar, XGrammarGrammar) or grammar.finished:
+            matcher = active_matcher(info.grammars[i])
+            if matcher is None:
                 continue
 
             draft = plan_grammar_draft(
-                matcher=grammar.matcher,
+                matcher=matcher,
                 vocab_size=info.vocab_size,
                 max_draft_tokens=width - 1,
                 remaining_tokens=req.sampling_params.max_new_tokens
