@@ -31,7 +31,7 @@ from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
 )
 from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
-from sglang.srt.speculative.gaad_adapter import plan_eagle_batch
+from sglang.srt.speculative.gaad_adapter import merge_block_drafts, plan_model_batch
 from sglang.srt.utils.device import async_h2d, is_npu
 from sglang.test.test_utils import CustomTestCase
 
@@ -82,6 +82,47 @@ class TestGrammarVerify(CustomTestCase):
             with self.subTest(width=width):
                 self.check_width(width)
 
+    def test_block_cutoff_selects_bonus_before_matching_zero_padding(self):
+        if self.device.type != "cuda":
+            self.skipTest("Static DFlash and DSpark drafts require CUDA")
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import AcceptGreedy
+
+        batch = SimpleNamespace(
+            reqs=[
+                SimpleNamespace(
+                    output_ids=[ROOT], sampling_params=SimpleNamespace(max_new_tokens=n)
+                )
+                for n in (2, 4, 20)
+            ],
+            sampling_info=SimpleNamespace(
+                facts=SimpleNamespace(all_greedy=True),
+                grammars=[make_grammar(self.full) for _ in range(3)],
+                vocab_size=VOCAB_SIZE,
+            ),
+        )
+        for width in (8, 16):
+            tokens = torch.full((3, width), WRONG, device=self.device)
+            tokens[:, 0] = ROOT
+            merged, cutoff, tree = merge_block_drafts(batch, tokens)
+            self.assertEqual(cutoff[:2].tolist(), [1, 3])
+            child, _, host = tree.resolve()
+            self.assertEqual(child[0, 0].item(), -1)
+            self.assertEqual(child[1, 2].item(), -1)
+            self.assertTrue(torch.equal(merged.cpu(), host))
+            # Match every padding ID. The last prediction must never leak
+            # into a shorter row or increment the committed prefix.
+            predict = merged.roll(-1, dims=1)
+            predict[:, -1] = WRONG
+            correct, bonus, _ = AcceptGreedy.execute(
+                candidates=merged,
+                target_predict=predict,
+                target_logits=None,
+                verify_num_draft_tokens=width,
+                cutoff_verify_lens=cutoff,
+            )
+            self.assertEqual(correct.tolist(), (cutoff - 1).tolist())
+            self.assertEqual(bonus[:2].tolist(), [0, 0])
+
     def test_planner_to_greedy_verify(self):
         """Matching padding must neither advance the grammar nor count as a draft."""
         for width in (4, 9):
@@ -111,7 +152,7 @@ class TestGrammarVerify(CustomTestCase):
             seq_lens=torch.tensor([1, 15, 16, 127], device=device),
             seq_lens_sum=159,
         )
-        plan = plan_eagle_batch(batch, draft, topk=1, width=width)
+        plan = plan_model_batch(batch, draft, topk=1, width=width)
         staged = plan.stage(device=device)
         self.check_ranks("planner candidates", staged.tokens)
         self.check_ranks("planner lengths", staged.valid_lens)

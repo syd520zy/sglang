@@ -16,8 +16,11 @@ ALGORITHMS = {
     "eagle3": ("EAGLE3",),
     "eagle3-gaad": ("EAGLE3",),
     "dflash": ("DFLASH",),
+    "dflash-gaad": ("DFLASH",),
     "dspark": ("DSPARK",),
+    "dspark-gaad": ("DSPARK",),
     "ngram": ("NGRAM",),
+    "ngram-gaad": ("NGRAM",),
 }
 TARGET_SETTINGS = (
     "version",

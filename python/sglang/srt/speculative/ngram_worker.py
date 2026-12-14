@@ -80,6 +80,7 @@ def _derive_tree_links(
 class NGRAMWorker(BaseSpecWorker):
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _uses_ngram_corpus = True
+    _use_gaad = False
     uses_causal_verify = False
 
     def alloc_memory_pool(self, **kwargs):
@@ -116,6 +117,7 @@ class NGRAMWorker(BaseSpecWorker):
             return
 
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
+        self._use_gaad = get_spec().speculative_gaad
         # rids of the last decode batch; used to erase corpus match state for
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
@@ -172,6 +174,10 @@ class NGRAMWorker(BaseSpecWorker):
         )
 
     def add_external_corpus(self, corpus_id: str, token_chunks: list[list[int]]) -> int:
+        if self._use_gaad:
+            raise ValueError(
+                "--speculative-gaad does not support external NGRAM corpora."
+            )
         return self.ngram_corpus.load_external_corpus_named(corpus_id, token_chunks)
 
     def commit_corpus_load(self, corpus_id: str, loaded_token_count: int) -> None:
@@ -311,6 +317,10 @@ class NGRAMWorker(BaseSpecWorker):
         assert total_draft_token_num == bs * self.draft_token_num, (
             f"{total_draft_token_num=}, {bs=}, {self.draft_token_num=}"
         )
+        if self._use_gaad:
+            from sglang.srt.speculative.gaad_adapter import merge_ngram_drafts
+
+            return merge_ngram_drafts(batch, req_drafts, mask)
         return req_drafts, mask
 
     _host_tree_links = staticmethod(_derive_tree_links)

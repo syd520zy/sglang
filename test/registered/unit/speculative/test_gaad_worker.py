@@ -24,7 +24,11 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
-from sglang.srt.speculative.gaad_adapter import plan_eagle_batch
+from sglang.srt.speculative.gaad_adapter import (
+    merge_block_drafts,
+    merge_ngram_drafts,
+    plan_model_batch,
+)
 from sglang.srt.speculative.gaad_worker import GaaDWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -343,7 +347,7 @@ class TestGaaDWorker(CustomTestCase):
         batch = self.batch([None, grammar])
         batch.reqs[1].sampling_params.max_new_tokens = 4
         tokens = torch.tensor([[1, 2, 3], [AB, ord("!"), ord("x")]])
-        plan = plan_eagle_batch(batch, tokens, topk=1, width=4)
+        plan = plan_model_batch(batch, tokens, topk=1, width=4)
         self.assertEqual(plan.rows[0].token_ids, (1, 2, 3))
         self.assertEqual(plan.rows[1].token_ids, (AB, ord("c")))
         self.assertEqual(grammar.accepted_tokens, [ord("z")])
@@ -356,24 +360,80 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs[1].output_ids.append(AB)
         batch.reqs.reverse()
         batch.sampling_info.grammars.reverse()
-        plan = plan_eagle_batch(batch, tokens.flip(0), topk=1, width=4)
+        plan = plan_model_batch(batch, tokens.flip(0), topk=1, width=4)
         self.assertEqual(plan.rows[0].token_ids, (ord("c"),))
         self.assertEqual(plan.rows[1].token_ids, (1, 2, 3))
+
+    def test_block_drafts_keep_root_and_cut_padding(self):
+        batch = self.batch([self.grammar(), None, self.grammar()])
+        batch.reqs[0].sampling_params.max_new_tokens = 4
+        batch.reqs[2].sampling_params.max_new_tokens = 2
+        tokens = torch.tensor([[122, 8, 9, 10]] * 3, dtype=torch.int32)
+        merged, lens, tree = merge_block_drafts(batch, tokens)
+        child, sibling, host = tree.resolve()
+        self.assertEqual(merged.dtype, tokens.dtype)
+        self.assertEqual(
+            merged.tolist(), [[122, AB, 99, 0], [122, 8, 9, 10], [122, 0, 0, 0]]
+        )
+        self.assertEqual(lens.tolist(), [3, 4, 1])
+        self.assertEqual(child.tolist(), [[1, 2, -1, -1], [1, 2, 3, -1], [-1] * 4])
+        self.assertTrue((sibling == -1).all())
+        self.assertTrue(torch.equal(host, merged))
+        self.assertEqual(tokens[0].tolist(), [122, 8, 9, 10])
+        original, lens, tree = merge_block_drafts(self.batch([None] * 3), tokens)
+        self.assertIs(original, tokens)
+        self.assertIsNone(lens)
+        self.assertIsNone(tree)
+
+    def test_ngram_extension_and_padding(self):
+        batch = self.batch([self.grammar(), None, self.grammar()])
+        batch.reqs[0].sampling_params.max_new_tokens = 4
+        batch.reqs[2].sampling_params.max_new_tokens = 2
+        tokens = np.array(
+            [[122, 0, 0, 0], [122, 1, 2, 0], [122, AB, 99, 0]], dtype=np.int32
+        )
+        mask = np.tile(np.eye(4, dtype=bool), (3, 1, 1))
+        mask[:, :, 0] = True
+        mask[1:, 2, 1] = True
+        before = mask[1].copy()
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        self.assertEqual(
+            ids.reshape(3, 4).tolist(),
+            [[122, AB, 99, 0], [122, 1, 2, 0], [122, 0, 0, 0]],
+        )
+        self.assertTrue(np.array_equal(tree.reshape(3, 4, 4)[1], before))
+        child, sibling = ngram_worker._derive_tree_links(tree, 3, 4)
+        self.assertEqual(child[0].tolist(), [1, 2, -1, -1])
+        self.assertEqual(child[2].tolist(), [-1] * 4)
+        self.assertTrue((sibling[[0, 2]] == -1).all())
+
+    def test_ngram_preserves_dynamic_choice_and_rejects_external_corpus(self):
+        batch = self.batch([self.grammar("z[xy]abc")])
+        tokens = np.array([122, 120, 0, 0], dtype=np.int64)
+        mask = np.eye(4, dtype=np.int64)
+        mask[:, 0] = 1
+        ids, tree = merge_ngram_drafts(batch, tokens, mask.ravel())
+        self.assertEqual(ids.tolist(), [122, 120, AB, 99])
+        self.assertTrue(np.array_equal(tree.reshape(4, 4), np.tri(4)))
+        worker = object.__new__(ngram_worker.NGRAMWorker)
+        worker._use_gaad = True
+        with self.assertRaisesRegex(ValueError, "external NGRAM"):
+            worker.add_external_corpus("test", [[1, 2]])
 
     def test_model_draft_bypass(self):
         wrapped = ReasonerGrammarObject(self.grammar(), think_end_ids=[63])
         wrapped.maybe_init_reasoning(True)
         batch = self.batch([wrapped])
         tokens = torch.tensor([[1, 2, 3]])
-        self.assertIsNone(plan_eagle_batch(batch, tokens, topk=1, width=4))
+        self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
         wrapped.maybe_init_reasoning(False)
-        plan = plan_eagle_batch(batch, tokens, topk=1, width=4)
+        plan = plan_model_batch(batch, tokens, topk=1, width=4)
         self.assertEqual(plan.rows[0].token_ids[0], AB)
         batch.reqs[0].sampling_params.max_new_tokens = 1
-        self.assertIsNone(plan_eagle_batch(batch, tokens, topk=1, width=4))
+        self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
         batch.reqs[0].sampling_params.max_new_tokens = 4
         batch.sampling_info.facts = SamplingFacts(grammar=True)
-        self.assertIsNone(plan_eagle_batch(batch, tokens, topk=1, width=4))
+        self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
 
     def test_cuda_backend_selection(self):
         # Plan on the host without allocating any CUDA tensors.

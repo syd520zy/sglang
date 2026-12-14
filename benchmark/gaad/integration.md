@@ -7,7 +7,8 @@ covers the original baselines and opt-in mixed drafts.
 
 ## Current integration
 
-- The `--speculative-gaad` flag retains the NEXTN/EAGLE or EAGLE3 worker.
+- The `--speculative-gaad` flag keeps the selected NEXTN/EAGLE, EAGLE3,
+  DFlash, DSpark or NGRAM worker.
   CUDA TP1, fixed steps, top-k 1 and XGrammar are the initial scope.
   Rejection sampling, simulated acceptance and block verification are excluded.
   Leave the flag off for other configurations.
@@ -15,7 +16,7 @@ covers the original baselines and opt-in mixed drafts.
   batch before the next model draft. The usual sampling barrier in
   `VerifyStep.adjust` runs after the target launch, too late for planning.
   The result processor remains the owner of grammar advancement.
-- `speculative/gaad_adapter.py::plan_eagle_batch` uses the launch-ordered
+- `speculative/gaad_adapter.py::plan_model_batch` uses the launch-ordered
   matchers and remaining budgets. Non-greedy and wholly ineligible batches
   bypass the transfer. Within a mixed batch an ineligible row keeps its
   budgeted model prefix. A zero-length plan verifies only the root.
@@ -96,26 +97,31 @@ indices at the first failing step. Distinguish a planner disagreement from a
 target prediction difference. The greedy HIP broadcast in `eagle_utils.py`
 does not establish Ascend behavior. Require separate runs on 910B and 910C.
 
-## Later algorithms
+## Static block drafts and NGRAM
 
-| Algorithm | First experiment | Additional dependencies |
-| --- | --- | --- |
-| DFlash | Replace the fixed-width block before `HostVerifyTree.from_block` and flattening in `dflash_worker_v2.py`. | Keep full logits for grammar. Rebuild or disable selection based on old draft scores. Defer ragged planning and changing block size. |
-| DSpark | Start in the grammar-aware eager path in `dspark_components/dspark_worker_v2.py`. | Keep the folded epilogue disabled. Reconcile block scores, rank agreement and recurrent-state updates after replacing candidates. |
-| NGRAM | Restrict `ngram_worker.py` to a linear host proposal first. | Rebuild the trie-derived mask and retrieval links together. The current platform guard excludes NPU and grammar overlap differs from EAGLE. Tree support and Ascend admission need separate validation. |
+DFlash counts the root in the block size. DSpark adds it to gamma. Both use
+`merge_block_drafts` before binding the verification rows. A causal target
+forward sees a legal ID in every slot. The host grammar tree stops after the
+planned prefix. The greedy accept kernel receives the same limit including
+the root and gathers the bonus at the capped position. Even a target argmax
+of zero cannot commit a padding slot.
 
-The baseline client checks the resolved algorithm and width. In
-`arg_groups/speculative_hook.py`, both block algorithms resolve to one draft
-step and top-k 1. DFlash counts the root in its block size. DSpark adds the
-root to gamma and can read the verify IDs from a folded draft graph. Replacing
-only `draft_tokens` misses that second source. In static mode build a fresh
-root-plus-prefix row for both sources before constructing the grammar tree.
-NGRAM derives top-k from maximum BFS breadth and copies both host arrays
-before reconstructing the device links. Apply any future edit before those
-copies and preserve the same host arrays for `_derive_tree_links`.
+On DSpark the input can come from the draft graph or a concatenated tensor.
+The merged block supplies both the target input and the separate draft slice
+used by finalization. A live plan disables folded acceptance. Both algorithms
+require static verification because the original model confidence describes
+the draft before merging. Sampled batches use the native path.
 
-For each algorithm compare feature off and on at the same revision. Require
-positive grammar proposal counts, exact greedy output IDs and finish reasons,
-and no TP2 disagreement before reporting performance. Report fallbacks and
-actual valid proposals separately so fixed-width padding cannot inflate the
-proposal denominator.
+NGRAM supports BFS with both breadths set to one and no external corpus.
+The corpus pads a short path with zero-valued root children. Infer the depth
+from the ancestor mask. Treat a single zero child as a miss, since it cannot
+be distinguished from padding. The target can still emit zero. Rebuild each
+eligible row and its mask together before staging. Both CPU grammar traversal
+and device verification then derive links from the same mask. Rows without
+an active matcher retain the original corpus result.
+
+Use the same weights, precision, whitespace policy and verification width for
+each native and combined pair. Confirm positive grammar proposal counts and
+compare greedy token IDs and finish reasons. Check streaming text and usage
+counts separately at each concurrency. Exclude mismatched trials from speed
+claims. The combined path currently requires CUDA TP1.

@@ -1,7 +1,7 @@
 # GaaD baselines and verification (SGLang #57870)
 
 Use a dedicated Linux CUDA instance and the same checkout for the client and server.
-The standalone checks exercise T1, T2 and the linear MTP/EAGLE3 adapter.
+The checks exercise T1, T2, MTP/EAGLE3, static DFlash/DSpark and linear NGRAM.
 Collect the original baselines before enabling the model-assisted GaaD flag. See the
 [integration notes](integration.md) for the worker and scheduler dependencies.
 
@@ -230,7 +230,7 @@ The comparator requires explicit LM head precision in both captures. Older
 captures without this field remain diagnostic evidence and should be reviewed
 alongside their recorded launch arguments.
 
-## Additional algorithm baselines
+## Static DFlash, static DSpark and linear NGRAM
 
 Use one supported target, matching draft checkpoint and tool parser per pair.
 Set `TARGET` and `mode` in both terminals. Set `PARSER` in the server terminal
@@ -257,15 +257,25 @@ The current NGRAM hook excludes Ascend. Use no external NGRAM corpus and restart
 the service before each trial to reset its host trie.
 
 ```bash
-# Server terminal, first plain and then candidate in separate processes
+# Server terminal, restart between plain, native and combined runs
 python -m sglang.launch_server --model-path "$TARGET" --tool-call-parser "$PARSER" "${common[@]}"
 python -m sglang.launch_server --model-path "$TARGET" --tool-call-parser "$PARSER" "${common[@]}" "${extra[@]}"
+python -m sglang.launch_server --model-path "$TARGET" --tool-call-parser "$PARSER" "${common[@]}" "${extra[@]}" --speculative-gaad
 
 # Client terminal, set mode to dflash, dspark or ngram
 measure_gaad_baseline "$mode-plain" plain "$TARGET"
 measure_gaad_baseline "$mode" "$mode" "$TARGET" --reference "$RUNS/$mode-plain/greedy.json"
+measure_gaad_baseline "$mode-gaad" "$mode-gaad" "$TARGET" --reference "$RUNS/$mode/greedy.json"
 python benchmark/gaad/summarize.py "$RUNS/$mode" --references "$RUNS/$mode-plain"
+python benchmark/gaad/summarize.py "$RUNS/$mode-gaad" --references "$RUNS/$mode"
 ```
+
+For example, use Qwen3-4B with the `qwen` tool parser and either
+`z-lab/Qwen3-4B-DFlash-b16` or `deepseek-ai/dspark_qwen3_4b_block7`.
+The corresponding verification widths are 16 and 8. NGRAM uses the target
+alone. Check for positive `grammar` counts in `GaaD model draft batch` or
+`GaaD NGRAM draft` debug records. For NGRAM, `depth=0` and `valid>0` show
+that the grammar supplied candidates on a trie miss.
 
 ## TP2 diagnostics and Ascend acceptance
 

@@ -231,8 +231,33 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         )
 
     if cfg.speculative_gaad:
-        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
-            raise ValueError("--speculative-gaad requires NEXTN, EAGLE or EAGLE3.")
+        if cfg.speculative_algorithm in ("DFLASH", "DSPARK"):
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
+            )
+
+            if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+                raise ValueError(
+                    "--speculative-gaad requires SGLANG_RAGGED_VERIFY_MODE=static."
+                )
+        elif cfg.speculative_algorithm == "NGRAM":
+            if (
+                cfg.speculative_ngram_match_type != "BFS"
+                or cfg.speculative_ngram_min_bfs_breadth != 1
+                or cfg.speculative_ngram_max_bfs_breadth != 1
+                or cfg.speculative_ngram_external_corpus_path is not None
+                or (
+                    cfg.speculative_num_draft_tokens is not None
+                    and cfg.speculative_num_draft_tokens < 2
+                )
+            ):
+                raise ValueError(
+                    "--speculative-gaad requires linear NGRAM BFS (both breadths 1), "
+                    "at least two slots and no external corpus."
+                )
+        elif cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+            raise ValueError("--speculative-gaad requires a supported linear drafter.")
         if cfg.device != "cuda" or get_platform().is_hip:
             raise ValueError("--speculative-gaad currently requires CUDA.")
         if cfg.grammar_backend not in (None, "xgrammar"):

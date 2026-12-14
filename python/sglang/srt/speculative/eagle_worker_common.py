@@ -466,9 +466,9 @@ def build_eagle_verify_input(
     # window and KV allocation intact when replacing the target-vocabulary IDs.
     staged = None
     if use_gaad and batch.has_grammar:
-        from sglang.srt.speculative.gaad_adapter import plan_eagle_batch
+        from sglang.srt.speculative.gaad_adapter import plan_model_batch
 
-        plan = plan_eagle_batch(batch, draft_tokens, topk=topk, width=num_draft_tokens)
+        plan = plan_model_batch(batch, draft_tokens, topk=topk, width=num_draft_tokens)
         if plan is not None:
             staged = plan.stage(device=draft_tokens.device)
             draft_tokens = staged.tokens

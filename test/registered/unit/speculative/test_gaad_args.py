@@ -146,6 +146,36 @@ class TestModelGrammarDraftArgs(CustomTestCase):
                 )
                 self.assertTrue(resolution_result(args, "speculative_gaad"))
 
+    def test_block_models_reject_ragged_verification(self):
+        with patch(
+            "sglang.srt.speculative.ragged_verify.read_ragged_verify_mode",
+            return_value="compact",
+        ):
+            for algo in ("DFLASH", "DSPARK"):
+                with (
+                    self.subTest(algo=algo),
+                    self.assertRaisesRegex(ValueError, "RAGGED_VERIFY_MODE=static"),
+                ):
+                    self.resolve(speculative_algorithm=algo)
+
+    def test_linear_ngram(self):
+        settings = dict(
+            speculative_algorithm="NGRAM", speculative_ngram_max_bfs_breadth=1
+        )
+        args = self.resolve(**settings)
+        self.assertEqual(resolution_result(args, "speculative_algorithm"), "NGRAM")
+        for invalid in (
+            dict(speculative_ngram_match_type="PROB"),
+            dict(speculative_ngram_min_bfs_breadth=2),
+            dict(speculative_ngram_external_corpus_path="unused"),
+            dict(speculative_num_draft_tokens=1),
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "linear NGRAM"),
+            ):
+                self.resolve(**settings, **invalid)
+
     def test_incompatible_model_drafts(self):
         for settings in (
             dict(speculative_algorithm=None),

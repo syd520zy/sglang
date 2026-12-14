@@ -125,7 +125,8 @@ class Spec(msgspec.Struct):
     speculative_gaad: A[
         bool,
         Arg(
-            help="Merge XGrammar jumps into greedy NEXTN/EAGLE or EAGLE3 drafts "
+            help="Merge XGrammar jumps into greedy NEXTN/EAGLE, EAGLE3, static "
+            "DFLASH/DSPARK or linear NGRAM BFS drafts "
             "within the existing linear verification window (CUDA TP1)."
         ),
     ] = False

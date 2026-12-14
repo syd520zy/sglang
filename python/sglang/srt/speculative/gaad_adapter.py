@@ -1,4 +1,4 @@
-"""Linear, greedy MTP and EAGLE3 drafts in the target model's vocabulary."""
+"""Linear, greedy drafts in the target model's vocabulary."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.speculative.gaad_planner import GrammarDraft, plan_grammar_draft
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
     from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +158,7 @@ def active_matcher(grammar: BaseGrammarObject | None) -> GrammarMatcher | None:
     return grammar.matcher
 
 
-def plan_eagle_batch(
+def plan_model_batch(
     batch: ScheduleBatch, draft_tokens: torch.Tensor, *, topk: int, width: int
 ) -> DraftBatch | None:
     """Use the launch order and the same committed prefix as standalone GaaD."""
@@ -186,3 +188,69 @@ def plan_eagle_batch(
             sum(sum(row.from_grammar) for row in plan.rows),
         )
     return plan
+
+
+def merge_block_drafts(
+    batch: ScheduleBatch, tokens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, HostVerifyTree | None]:
+    """Keep the fixed forward width and cut both host traversal and device accept."""
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+
+    width = tokens.shape[1]
+    plan = plan_model_batch(batch, tokens[:, 1:], topk=1, width=width)
+    if plan is None:
+        return tokens, None, None
+    staged = plan.stage(device=tokens.device)
+    merged = torch.cat((tokens[:, :1], staged.tokens.to(tokens.dtype)), dim=1)
+    lengths = np.array([len(row.token_ids) for row in plan.rows])
+    links = np.arange(1, width + 1, dtype=np.int64)
+    children = torch.from_numpy(np.where(links <= lengths[:, None], links, -1))
+    tree = HostVerifyTree.from_device(children, torch.full_like(children, -1), merged)
+    # A verification cutoff counts the root. The final logit supplies the bonus.
+    return merged, staged.valid_lens + 1, tree
+
+
+def merge_ngram_drafts(
+    batch: ScheduleBatch, tokens: np.ndarray, mask: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rewrite only live grammar rows of a breadth-one BFS result on the host."""
+    info = batch.sampling_info
+    if not info.facts.all_greedy or not info.grammars:
+        return tokens, mask
+    bs = len(batch.reqs)
+    rows = tokens.reshape(bs, -1)
+    width = rows.shape[1]
+    trees = mask.reshape(bs, width, width)
+    for i, req in enumerate(batch.reqs):
+        matcher = active_matcher(info.grammars[i])
+        remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
+        if matcher is None or remaining < 1:
+            continue
+        # fillResult pads with zero-valued children of the root. A singleton
+        # zero is ambiguous, so conservatively leave that choice to the target.
+        depth = int(trees[i].sum(axis=1).max()) - 1
+        if depth == 1 and rows[i, 1] == 0:
+            depth = 0
+        draft = rows[i, 1 : depth + 1].tolist()
+        plan = plan_grammar_draft(
+            matcher=matcher,
+            vocab_size=info.vocab_size,
+            max_draft_tokens=width - 1,
+            remaining_tokens=remaining,
+            draft_tokens=draft,
+        )
+        n = len(plan.token_ids)
+        rows[i, 1 : n + 1] = plan.token_ids
+        rows[i, n + 1 :] = 0
+        # Unreachable slots attend only to themselves, as in standalone GaaD.
+        trees[i].fill(False)
+        np.fill_diagonal(trees[i], True)
+        trees[i, : n + 1, : n + 1] = np.tri(n + 1, dtype=bool)
+        logger.debug(
+            "GaaD NGRAM draft: width=%d depth=%d valid=%d grammar=%d",
+            width,
+            depth,
+            n,
+            sum(plan.from_grammar),
+        )
+    return tokens, mask
