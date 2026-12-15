@@ -9,7 +9,11 @@ from time import perf_counter_ns
 import torch
 from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
 
-from sglang.srt.speculative.gaad_adapter import plan_draft_rows, read_model_drafts
+from sglang.srt.speculative.gaad_adapter import (
+    plan_draft_rows,
+    plan_linear_drafts,
+    read_model_drafts,
+)
 
 VOCAB_SIZE = 256
 SCHEMA = {
@@ -81,7 +85,30 @@ def measure(args, device, ctx, batch, steps, width, conflict):
             counts = proposal_counts(plan, drafts)
         del drafts, plan
     names = ("read", "plan", "stage", "total")
+    # The phase breakdown above deliberately serializes the copy and planner.
+    # Also measure the worker path, including the initial jump during D2H.
+    worker_samples = []
+    for i in range(args.warmup + args.iterations):
+        start = perf_counter_ns()
+        worker_plan = plan_linear_drafts(
+            draft_tokens=tokens,
+            matchers=matchers,
+            remaining_tokens=remaining,
+            vocab_size=VOCAB_SIZE,
+            width=width,
+            topk=1,
+            all_greedy=True,
+        )
+        staged = worker_plan.stage(device=device)
+        if backend:
+            backend.synchronize()
+        if i >= args.warmup:
+            worker_samples.append(perf_counter_ns() - start)
+        del staged
+    if proposal_counts(worker_plan, [model] * batch) != counts:
+        raise ValueError("Worker path changed grammar proposals")
     return {
+        "worker_median_us": median(worker_samples) / 1000,
         "median_us": {
             name: median(times) / 1000
             for name, times in zip(names, zip(*samples), strict=True)

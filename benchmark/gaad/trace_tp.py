@@ -1,4 +1,4 @@
-"""Inspect a CUDA TP1 divergence or check TP2 agreement without broadcasting."""
+"""Inspect TP1 divergences or check TP2 agreement without broadcasting."""
 
 import argparse
 import hashlib
@@ -17,6 +17,7 @@ def capture_verify(batch, verify_input, mask, target, accept):
     masks = mask.vocab_mask.reshape(len(candidates), width, -1).cpu().numpy()
     target = target.view(-1, width).tolist()
     slots = accept.accept_index.tolist()
+    children = verify_input.retrieve_next_token.reshape(-1, width).tolist()
     counts = accept.accept_lens.tolist()
     for i, req in enumerate(batch.reqs):
         if (req.rid or "").startswith("gaad-check-"):
@@ -24,6 +25,7 @@ def capture_verify(batch, verify_input, mask, target, accept):
                 req.rid,
                 {
                     "candidates": candidates[i],
+                    "children": children[i],
                     "mask_sha256": hashlib.sha256(masks[i].tobytes()).hexdigest(),
                     "argmax": target[i],
                     "slots": [slot - i * width for slot in slots[i][: counts[i]]],
@@ -32,7 +34,15 @@ def capture_verify(batch, verify_input, mask, target, accept):
 
 
 def trace_scheduler(
-    server_args, port_args, gpu_id, tp_rank, *args, directory, single_rank, **kwargs
+    server_args,
+    port_args,
+    gpu_id,
+    tp_rank,
+    *args,
+    directory,
+    single_rank,
+    plain,
+    **kwargs,
 ):
     import time
     from unittest.mock import patch
@@ -42,7 +52,7 @@ def trace_scheduler(
         SchedulerBatchResultProcessor,
         _get_speculative_output_stride,
     )
-    from sglang.srt.sampling import sampling_pipeline
+    from sglang.srt.sampling import grammar_mask, sampling_pipeline
     from sglang.srt.speculative import eagle_utils, eagle_worker_common
 
     original = SchedulerBatchResultProcessor.resolve_output_ids
@@ -53,6 +63,45 @@ def trace_scheduler(
     steps = Counter()
     current_mask = None
     mask_us = 0
+
+    original_sample = sampling_pipeline.SamplingPipeline.sample
+    original_decode_mask = grammar_mask.build_grammar_mask
+
+    def trace_decode_mask(*args, **kwargs):
+        nonlocal current_mask
+        current_mask = original_decode_mask(*args, **kwargs)
+        return current_mask
+
+    def trace_sample(pipeline, logits_output, forward_batch, **kwargs):
+        nonlocal current_mask
+        current_mask = None
+        tokens = original_sample(pipeline, logits_output, forward_batch, **kwargs)
+        rids = forward_batch.rids or []
+        if not any((rid or "").startswith("gaad-check-") for rid in rids):
+            return tokens
+        if current_mask is None or not forward_batch.sampling_info.facts.all_greedy:
+            raise RuntimeError("Plain tracing requires greedy grammar sampling")
+        masks = current_mask.vocab_mask.cpu().numpy()
+        scores, ids = logits_output.next_token_logits.topk(2, dim=-1)
+        for rid, token, mask, top_ids, values in zip(
+            rids, tokens.tolist(), masks, ids.tolist(), scores.tolist(), strict=True
+        ):
+            if not (rid or "").startswith("gaad-check-"):
+                continue
+            record = {
+                "rid": rid,
+                "step": steps[rid],
+                "token": token,
+                "mask_sha256": hashlib.sha256(mask.tobytes()).hexdigest(),
+                "top2": [
+                    [idx, score]
+                    for idx, score in zip(top_ids, values)
+                    if math.isfinite(score)
+                ],
+            }
+            print(json.dumps(record), file=log)
+            steps[rid] += 1
+        return tokens
 
     def trace_mask(**kwargs):
         nonlocal current_mask, mask_us
@@ -204,7 +253,14 @@ def trace_scheduler(
         ExitStack() as hooks,
         patch.object(SchedulerBatchResultProcessor, "resolve_output_ids", trace),
     ):
-        if single_rank:
+        if plain:
+            hooks.enter_context(
+                patch.object(grammar_mask, "build_grammar_mask", trace_decode_mask)
+            )
+            hooks.enter_context(
+                patch.object(sampling_pipeline.SamplingPipeline, "sample", trace_sample)
+            )
+        elif single_rank:
             hooks.enter_context(patch.object(step_type, "adjust", trace_adjust))
             hooks.enter_context(patch.object(step_type, "commit", trace_commit))
         else:
@@ -224,19 +280,22 @@ def serve(directory, argv):
     args = prepare_server_args(argv)
     args.resolve_once()
     cfg = resolving_view(args)
-    single_rank = cfg.tp_size == 1 and cfg.device == "cuda"
+    single_rank = cfg.tp_size == 1 and cfg.device in ("cuda", "npu")
     if (cfg.nnodes, cfg.dp_size, cfg.pp_size) != (1, 1, 1) or not (
         single_rank or cfg.tp_size == 2
     ):
-        raise ValueError("Use single-node CUDA TP1 or TP2 with DP=PP=1")
+        raise ValueError("Use single-node CUDA or NPU TP1/TP2 with DP=PP=1")
     if not cfg.disable_decode_cuda_graph or not cfg.disable_prefill_cuda_graph:
         raise ValueError(
             "Disable prefill and decode graphs for eager verification traces"
         )
     supported = {"EAGLE", "EAGLE3", "NEXTN"}
-    if single_rank:
+    plain = single_rank and cfg.speculative_algorithm is None
+    if single_rank and cfg.device == "cuda":
         supported.update(("DFLASH", "DSPARK", "NGRAM"))
-    if cfg.speculative_algorithm not in supported or cfg.speculative_eagle_topk != 1:
+    if not plain and (
+        cfg.speculative_algorithm not in supported or cfg.speculative_eagle_topk != 1
+    ):
         raise ValueError("Expected a supported linear speculative algorithm")
     from sglang.srt.entrypoints.http_server import launch_server
 
@@ -245,7 +304,10 @@ def serve(directory, argv):
         launch_server(
             args,
             run_scheduler_process_func=partial(
-                trace_scheduler, directory=directory, single_rank=single_rank
+                trace_scheduler,
+                directory=directory,
+                single_rank=single_rank,
+                plain=plain,
             ),
         )
     finally:
@@ -267,6 +329,7 @@ def check_device(row):
         or len(device["mask_sha256"]) != 64
         or candidates[0] != row["root"]
         or device["slots"] != list(range(n))
+        or device["children"][: n - 1] != list(range(1, n))
         or candidates[1:n] != row["verify"][:-1]
         or device["argmax"][:n] != row["verify"]
     ):
@@ -285,6 +348,18 @@ def aligned_trace(directory, run):
     aligned = []
     for result in run["results"]:
         rows = traces.pop(result["rid"], [])
+        if run["server"]["speculative_algorithm"] is None:
+            # Overlap may have launched a trailing sample after the stop.
+            n = len(result["output"])
+            if (
+                not n
+                or len(rows) not in (n, n + 1)
+                or [r["step"] for r in rows] != list(range(len(rows)))
+                or [r["token"] for r in rows[:n]] != result["output"]
+            ):
+                raise ValueError(f"Plain trace does not reproduce {result['rid']}")
+            aligned.append(rows[:n])
+            continue
         if not rows or len(rows) != result["spec_verify_ct"]:
             raise ValueError(f"Missing verify steps for {result['rid']}")
         output = [rows[0]["root"]]

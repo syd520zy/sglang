@@ -38,6 +38,7 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_for_v2_verify,
 )
 from sglang.srt.utils import is_cpu
+from sglang.srt.utils.device import async_h2d_tensor
 
 _is_cpu = is_cpu()
 
@@ -47,6 +48,22 @@ logger = logging.getLogger(__name__)
 USE_FULL_MASK = True
 # Tail of each request's context inserted into the trie once its prefill ends.
 NGRAM_EXTEND_PROMPT_WINDOW = 1024
+
+
+def _expand_tree_mask(
+    tree_mask: torch.Tensor, seq_lens_cpu: torch.Tensor, width: int
+) -> torch.Tensor:
+    """Prefix each query's tree row with its visible KV history.
+
+    Keep the compact mask on the device. Only the offsets depend on the
+    per-request history, so avoid a separate fill and cat for every request.
+    """
+    strides = seq_lens_cpu.numpy().astype(np.int64) + width
+    ends = np.cumsum(np.repeat(strides, width))
+    indices = ends[:, None] + np.arange(-width, 0)
+    dst = torch.ones(int(ends[-1]), dtype=tree_mask.dtype, device=tree_mask.device)
+    slots = async_h2d_tensor(torch.from_numpy(indices.ravel()), tree_mask.device)
+    return dst.scatter_(0, slots, tree_mask.flatten())
 
 
 def _derive_tree_links(
@@ -352,7 +369,15 @@ class NGRAMWorker(BaseSpecWorker):
         # Pre-sync: only needs seq_lens_cpu, so build before the blocking
         # accept sync inside _prepare_draft_tokens.
         ones_masks = None
-        if USE_FULL_MASK and not _is_cpu and self._uses_ngram_corpus:
+        expand_once = (
+            self._uses_ngram_corpus and self._use_gaad and tree_mask.is_cuda and bs > 1
+        )
+        if (
+            USE_FULL_MASK
+            and not _is_cpu
+            and self._uses_ngram_corpus
+            and not expand_once
+        ):
             ones_masks = [
                 torch.ones(
                     (self.draft_token_num, batch.seq_lens_cpu[i]),
@@ -432,7 +457,9 @@ class NGRAMWorker(BaseSpecWorker):
             # The tree is already on the device. GaaD only knows the row
             # width after planning, so pad it with the visible prefix here.
             rows = tree_mask.view(bs, width, width)
-            if ones_masks is None:
+            if expand_once:
+                tree_mask = _expand_tree_mask(tree_mask, batch.seq_lens_cpu, width)
+            elif ones_masks is None:
                 tree_mask = torch.cat(
                     [
                         torch.nn.functional.pad(row, (prefix, 0), value=True).flatten()

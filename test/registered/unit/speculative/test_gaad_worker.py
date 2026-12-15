@@ -26,6 +26,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
 from sglang.srt.speculative.gaad_adapter import (
     merge_block_drafts,
+    merge_mtp_drafts,
     merge_ngram_drafts,
     plan_model_batch,
 )
@@ -327,20 +328,65 @@ class TestGaaDWorker(CustomTestCase):
         batch.has_grammar = True
         self.assertTrue(ScheduleBatch.grammar_needs_sync(batch))
 
-    def test_model_draft_needs_committed_grammar_before_verify(self):
+    def test_only_cuda_mtp_defers_grammar_to_the_model_draft_barrier(self):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
 
         for algorithm in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3):
             batch = NS(has_grammar=True, spec_algorithm=algorithm)
-            config = NS(speculative_gaad=False)
-            with patch(
-                "sglang.srt.managers.schedule_batch.get_spec", return_value=config
+            config = NS(speculative_gaad=False, speculative_algorithm=algorithm.name)
+            with (
+                patch(
+                    "sglang.srt.managers.schedule_batch.get_spec", return_value=config
+                ),
+                patch("sglang.srt.managers.schedule_batch.get_platform") as platform,
             ):
                 self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
                 config.speculative_gaad = True
+                platform.return_value.is_cuda = False
                 self.assertTrue(ScheduleBatch.grammar_needs_sync(batch))
+                platform.return_value.is_cuda = True
+                self.assertEqual(
+                    ScheduleBatch.grammar_needs_sync(batch), algorithm.is_eagle3()
+                )
                 batch.has_grammar = False
                 self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
+
+    def test_device_prefix_preserves_only_compatible_model_suffixes(self):
+        batch = self.batch([self.grammar("zabc[xy]") for _ in range(3)] + [None])
+        batch.reqs = [
+            MagicMock(output_ids=r.output_ids, sampling_params=r.sampling_params)
+            for r in batch.reqs
+        ]
+        batch.reqs[2].sampling_params.max_new_tokens = 5
+        ids = torch.tensor([[AB, 99, 120], [8, 9, 120], [1, 2, 3], [4, 5, 6]])
+        with patch("sglang.srt.speculative.gaad_adapter.async_d2h") as read:
+            staged = merge_mtp_drafts(batch, ids, {batch.reqs[2]: [10, 11]})
+            read.assert_not_called()
+        self.assertEqual(
+            staged.tokens.tolist(),
+            [[AB, 99, 120], [AB, 99, 120], [AB, 2, 3], [4, 5, 6]],
+        )
+        self.assertEqual(staged.valid_lens.tolist(), [3, 2, 1, 3])
+        self.assertEqual(ids[1].tolist(), [8, 9, 120])
+        self.assertEqual(batch.sampling_info.grammars[0].accepted_tokens, [122])
+
+    def test_ngram_expand_mask_with_variable_prefixes(self):
+        tree = np.stack([np.tri(4, dtype=bool), np.eye(4, dtype=bool)])
+        tree[1, 1, 0] = True
+        tree[1, 2, 0] = True  # Second child of the root.
+        lengths = torch.tensor([0, 7], dtype=torch.int32)
+        expected = torch.cat(
+            [
+                torch.nn.functional.pad(
+                    torch.from_numpy(row), (n, 0), value=True
+                ).flatten()
+                for row, n in zip(tree, lengths.tolist())
+            ]
+        )
+        mask = ngram_worker._expand_tree_mask(
+            torch.from_numpy(tree).flatten(), lengths, 4
+        )
+        torch.testing.assert_close(mask, expected)
 
     def test_model_draft_budget_and_launch_order(self):
         grammar = self.grammar()
@@ -403,6 +449,26 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs[0].output_ids.clear()
         self.assertIsNone(plan.host_tree(batch))
 
+    def test_ngram_merged_anchors_keep_siblings_and_cap_by_depth(self):
+        # Two root children from different trie anchors. Node 3 follows
+        # node 1, skipping its sibling. Its zero ID is a real candidate.
+        batch = self.batch([self.grammar("z[xy]abc") for _ in range(3)])
+        # One emitted root, one candidate and a target bonus.
+        batch.reqs[1].sampling_params.max_new_tokens = 3
+        tokens = np.tile([122, 120, 121, 0, 0], (3, 1))
+        mask = np.tile(np.eye(5, dtype=bool), (3, 1, 1))
+        mask[:, :, 0] = True
+        mask[:, 3, 1] = True
+        tokens[2, 4] = 98
+        mask[2, 4, 2] = True
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        self.assertEqual(ids.reshape(3, 5)[:, 2].tolist(), [121] * 3)
+        child, sibling = ngram_worker._derive_tree_links(tree, 3, 5)
+        self.assertEqual(child[:, 1].tolist(), [3, -1, 3])
+        self.assertEqual(child[:, 2].tolist(), [-1, -1, 4])
+        self.assertEqual(sibling[:, 1].tolist(), [2] * 3)
+        self.assertEqual(sibling[:, 2].tolist(), [-1] * 3)
+
     def test_ngram_unchanged_prefix_still_disconnects_padding(self):
         batch = self.batch([self.grammar("z[xy][ab]"), self.grammar("z[xy]abc")])
         tokens = np.array([[122, 120, 0, 0], [122, 120, AB, 99]], dtype=np.int64)
@@ -436,6 +502,20 @@ class TestGaaDWorker(CustomTestCase):
         self.assertEqual(child[0].tolist(), [1, 2, -1, -1])
         self.assertEqual(child[2].tolist(), [-1] * 4)
         self.assertTrue((sibling[[0, 2]] == -1).all())
+
+    def test_ngram_preserves_alternate_tokenization(self):
+        # XGrammar can jump to the single token AB. A corpus spelling it
+        # with two tokens must keep the rest of that matching chain.
+        grammars = [self.grammar(), self.grammar()]
+        batch = self.batch(grammars)
+        tokens = np.array([[122, 97, 98, 99], [122, 97, 98, 0]], dtype=np.int64)
+        mask = np.tile(np.tri(4, dtype=bool), (2, 1, 1))
+        mask[1, 3, 1:3] = False
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        self.assertEqual(ids.reshape(2, 4).tolist(), [[122, 97, 98, 99]] * 2)
+        self.assertEqual(tree.reshape(2, 4, 4).tolist(), [np.tri(4).tolist()] * 2)
+        for grammar in grammars:
+            self.assertEqual(grammar.accepted_tokens, [122])
 
     def test_ngram_preserves_dynamic_choice_and_rejects_external_corpus(self):
         batch = self.batch([self.grammar("z[xy]abc")])

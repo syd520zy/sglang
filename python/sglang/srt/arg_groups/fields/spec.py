@@ -127,7 +127,8 @@ class Spec(msgspec.Struct):
         Arg(
             help="Merge XGrammar jumps into greedy NEXTN/EAGLE, EAGLE3, static "
             "DFLASH/DSPARK or linear NGRAM BFS drafts "
-            "within the existing linear verification window (CUDA TP1)."
+            "within the existing linear verification window. CUDA TP1 supports "
+            "all of these. Experimental NPU TP1/TP2 supports NEXTN/EAGLE and EAGLE3."
         ),
     ] = False
     speculative_use_block_verification: A[

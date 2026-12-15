@@ -812,14 +812,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return self.dllm_config is not None
 
     def grammar_needs_sync(self) -> bool:
-        """Retire a grammar batch early when the next draft reads its FSM."""
-        return (
-            self.has_grammar
-            and not self.spec_algorithm.is_none()
-            and (
-                not self.spec_algorithm.supports_sampling_barrier()
-                or get_spec().speculative_gaad
-            )
+        """Retire early unless the worker resolves the FSM before its first read."""
+        if not self.has_grammar or self.spec_algorithm.is_none():
+            return False
+        if not self.spec_algorithm.supports_sampling_barrier():
+            return True
+        spec = get_spec()
+        # CUDA MTP launches the model draft before resolving the previous
+        # result at the grammar barrier. Host planning still needs retirement.
+        return spec.speculative_gaad and not (
+            spec.speculative_algorithm == "EAGLE" and get_platform().is_cuda
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:

@@ -231,6 +231,11 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         )
 
     if cfg.speculative_gaad:
+        ascend = cfg.device == "npu"
+        if ascend and cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+            raise ValueError(
+                "--speculative-gaad on NPU requires NEXTN/EAGLE or EAGLE3."
+            )
         if cfg.speculative_algorithm in ("DFLASH", "DSPARK"):
             from sglang.srt.speculative.ragged_verify import (
                 RaggedVerifyMode,
@@ -258,18 +263,22 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 )
         elif cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
             raise ValueError("--speculative-gaad requires a supported linear drafter.")
-        if cfg.device != "cuda" or get_platform().is_hip:
-            raise ValueError("--speculative-gaad currently requires CUDA.")
+        if not ascend and (cfg.device != "cuda" or get_platform().is_hip):
+            raise ValueError("--speculative-gaad requires CUDA or NPU.")
         if cfg.grammar_backend not in (None, "xgrammar"):
             raise ValueError("--speculative-gaad requires XGrammar.")
         if (
-            cfg.tp_size != 1
+            cfg.tp_size not in ((1, 2) if ascend else (1,))
+            or cfg.nnodes != 1
             or cfg.pp_size != 1
             or cfg.dp_size != 1
             or attn_dp_enabled_of(cfg)
             or cfg.disaggregation_mode != "null"
         ):
-            raise ValueError("--speculative-gaad requires a single CUDA worker.")
+            raise ValueError(
+                "--speculative-gaad requires single-node CUDA TP1 or NPU TP1/TP2 "
+                "with PP=DP=1, no DP attention or disaggregation."
+            )
         if (
             cfg.speculative_adaptive
             or cfg.speculative_use_rejection_sampling

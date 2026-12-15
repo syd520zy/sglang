@@ -323,6 +323,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="New run directory")
     parser.add_argument("--reference", type=Path, help="Previous run's greedy.json")
     parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--expect-device", choices=("cuda", "npu"))
+    parser.add_argument("--expect-tp-size", type=int, choices=(1, 2))
     parser.add_argument(
         "--record-graphs",
         action="store_true",
@@ -351,6 +353,10 @@ def main():
         response.raise_for_status()
         info = response.json()
         check_server(info, args.expect)
+        if args.expect_device and info.get("device") != args.expect_device:
+            parser.error(f"Expected {args.expect_device}, got {info.get('device')}")
+        if args.expect_tp_size and info.get("tp_size") != args.expect_tp_size:
+            parser.error(f"Expected TP{args.expect_tp_size}, got {info.get('tp_size')}")
         if (
             info.get("max_running_requests") is not None
             and args.concurrency > info["max_running_requests"]

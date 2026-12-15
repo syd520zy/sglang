@@ -125,6 +125,26 @@ def load_parallel(path, serial, seen):
     return parallel
 
 
+def check_graph_pair(eager_path, graph_path):
+    """Check output parity and observed replay on one worker configuration."""
+    seen = set()
+    captures = []
+    for path, disabled in ((eager_path, True), (graph_path, False)):
+        run = load_run(path)
+        if run["server"].get("disable_decode_cuda_graph") is not disabled:
+            raise ValueError(f"{path}: expected eager first, then graph")
+        parallel = load_parallel(path, run, seen)
+        captures.append((run, parallel))
+    for eager, graph in zip(*captures, strict=True):
+        settings = dict(graph["server"], disable_decode_cuda_graph=True)
+        if settings != eager["server"]:
+            raise ValueError("Only the decode graph setting may change")
+        compare(eager, dict(graph, server=settings))
+        print(
+            f"Concurrency {graph['concurrency']} decode passes: {graph['decode_passes']}"
+        )
+
+
 def summarize(paths, references=None, *, formal=False):
     if formal and (len(paths) < 3 or not references):
         raise ValueError("Formal comparison requires at least three paired trials")
@@ -204,9 +224,19 @@ if __name__ == "__main__":
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--references", nargs="+", type=Path)
     parser.add_argument(
+        "--graph-pair",
+        action="store_true",
+        help="Check eager and graph capture directories in that order",
+    )
+    parser.add_argument(
         "--formal",
         action="store_true",
         help="Require three or more paired trials and concurrent ID captures",
     )
     args = parser.parse_args()
-    summarize(args.paths, args.references, formal=args.formal)
+    if args.graph_pair:
+        if len(args.paths) != 2 or args.references or args.formal:
+            parser.error("use --graph-pair EAGER_DIR GRAPH_DIR")
+        check_graph_pair(*args.paths)
+    else:
+        summarize(args.paths, args.references, formal=args.formal)

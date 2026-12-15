@@ -158,6 +158,18 @@ class TestModelGrammarDraftArgs(CustomTestCase):
                 ):
                     self.resolve(speculative_algorithm=algo)
 
+    def test_ascend_linear_model_drafts(self):
+        for tp in (1, 2):
+            for algo, resolved in (("NEXTN", "EAGLE"), ("EAGLE3", "EAGLE3")):
+                with self.subTest(tp=tp, algo=algo):
+                    args = self.resolve(
+                        device="npu", tp_size=tp, speculative_algorithm=algo
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "speculative_algorithm"), resolved
+                    )
+                    self.assertTrue(resolution_result(args, "speculative_gaad"))
+
     def test_linear_ngram(self):
         settings = dict(
             speculative_algorithm="NGRAM", speculative_ngram_max_bfs_breadth=1
@@ -181,7 +193,16 @@ class TestModelGrammarDraftArgs(CustomTestCase):
             dict(speculative_algorithm=None),
             dict(speculative_algorithm="GAAD"),
             dict(speculative_algorithm="NGRAM"),
-            dict(device="npu"),
+            dict(device="cpu"),
+            dict(device="npu", tp_size=4),
+            dict(device="npu", tp_size=2, nnodes=2),
+            dict(
+                device="npu",
+                speculative_algorithm="NGRAM",
+                speculative_ngram_max_bfs_breadth=1,
+            ),
+            dict(device="npu", speculative_algorithm="DFLASH"),
+            dict(device="npu", speculative_algorithm="DSPARK"),
             dict(tp_size=2),
             dict(pp_size=2),
             dict(dp_size=2),

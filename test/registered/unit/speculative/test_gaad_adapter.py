@@ -1,12 +1,14 @@
 """Host-side handoff between linear model drafts and the GaaD planner."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
 
 from sglang.srt.speculative.gaad_adapter import (
+    check_tp_verify,
     plan_draft_rows,
     plan_linear_drafts,
     read_model_drafts,
@@ -83,6 +85,50 @@ class TestLinearDrafts(CustomTestCase):
                 )
                 self.assertEqual(plan.rows[0].token_ids, tuple(expected))
                 self.assertEqual(plan.count_grammar_accept([2]), 0)
+
+    def test_tp2_rejects_divergent_candidates_and_accepts(self):
+        from sglang.srt.sampling.verify_accept import TreeAccept
+
+        tree = SimpleNamespace(
+            draft_token=torch.tensor([1, 2, 0]),
+            retrieve_next_token=torch.tensor([[1, -1, -1]]),
+            retrieve_next_sibling=torch.tensor([[-1, -1, -1]]),
+        )
+        accept = TreeAccept(
+            tokens=torch.tensor([2, 3, 0]),
+            accept_index=torch.tensor([[0, 1, -1]]),
+            accept_lens=torch.tensor([2]),
+        )
+        reference = []
+
+        def gather(local, dim):
+            if not reference:
+                reference.append(local.clone())
+            return torch.cat([reference[0], local], dim=dim)
+
+        group = SimpleNamespace(all_gather=gather)
+        check_tp_verify(tree, accept, group)
+        accept.tokens[2] = 42  # Outside the live path.
+        accept.accept_index[0, 2] = 999  # Never gather unused slots.
+        check_tp_verify(tree, accept, group)
+        for tensor in (
+            tree.draft_token,
+            tree.retrieve_next_token,
+            tree.retrieve_next_sibling,
+            accept.tokens,
+            accept.accept_lens,
+        ):
+            tensor.view(-1)[0] -= 1
+            with self.assertRaisesRegex(RuntimeError, "TP2"):
+                check_tp_verify(tree, accept, group)
+            tensor.view(-1)[0] += 1
+        # Even two identical malformed decisions must fail without an
+        # out-of-bounds device gather before the collective.
+        accept.accept_index[0, 1] = 999
+        reference.clear()
+        with self.assertRaisesRegex(RuntimeError, "batch row 0"):
+            check_tp_verify(tree, accept, group)
+        self.assertEqual(len(reference), 1)
 
     def test_bypass_before_copy(self):
         matcher = GrammarMatcher(self.ctx)

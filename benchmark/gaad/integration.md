@@ -9,18 +9,27 @@ covers the original baselines and opt-in mixed drafts.
 
 - The `--speculative-gaad` flag keeps the selected NEXTN/EAGLE, EAGLE3,
   DFlash, DSpark or NGRAM worker.
-  CUDA TP1, fixed steps, top-k 1 and XGrammar are the initial scope.
+  CUDA TP1 supports these workers. Experimental single-node Ascend TP1/TP2
+  covers the EAGLE family only. Use fixed steps, top-k 1 and XGrammar.
   Rejection sampling, simulated acceptance and block verification are excluded.
   Leave the flag off for other configurations.
-- `ScheduleBatch.grammar_needs_sync` requests early retirement of a grammar
-  batch before the next model draft. The usual sampling barrier in
-  `VerifyStep.adjust` runs after the target launch, too late for planning.
-  The result processor remains the owner of grammar advancement.
+- With CUDA overlap, NEXTN/EAGLE launches the model draft first and calls
+  the sampling barrier before `merge_mtp_drafts` reads the grammar. Subtract
+  pending output IDs from the remaining budget and reserve one bonus. Only
+  the forced prefix and its limits cross to the device. Keep the model suffix
+  at a choice if its prefix agrees, otherwise cut the chain at the end of the
+  jump. Masked target verification still checks every reachable token. This
+  path can miss a later jump after a choice within the same step.
+- For the other mixed workers, `ScheduleBatch.grammar_needs_sync` requests
+  early retirement before planning. The result processor owns grammar
+  advancement in both paths.
 - `speculative/gaad_adapter.py::plan_model_batch` uses the launch-ordered
   matchers and remaining budgets. Non-greedy and wholly ineligible batches
   bypass the transfer. Within a mixed batch an ineligible row keeps its
   budgeted model prefix. A zero-length plan verifies only the root.
-  T1 forks the matcher when validating a model token.
+  The first grammar jump can run while model IDs are in flight to the host.
+  The planner waits on the copy event before reading them. CUDA stages the
+  merged IDs and valid lengths in a single contiguous transfer.
 - The target still verifies all reachable proposals. T1 marks forced
   positions even when the model agrees. The per-batch debug log reports
   these proposals before verification. The host helper
@@ -72,8 +81,9 @@ At most L drafts can match. The accepted run includes one target bonus.
 
 ## Ascend
 
-Stage int64 candidates with `utils.device.async_h2d`. The existing
-`sampling/host_verify_tree.py` copies tree links and IDs back asynchronously.
+Stage int64 candidates and int32 lengths with `utils.device.async_h2d`.
+Use the committed roots and the CPU plan for grammar traversal when possible.
+Otherwise `sampling/host_verify_tree.py` copies tree links and IDs back asynchronously.
 `sampling/grammar_mask.py::build_verify_grammar_mask` resolves the event
 before host traversal. Preserve stream ordering and
 buffer ownership. Start with uniform D as used in
@@ -91,7 +101,13 @@ sides and bound acceptance by the valid prefix. Validate the bonus lookup
 using `accept_index.shape[1]` as its stride. Check the next decode after
 one-token, partial and full commits before enabling graph replay.
 
-Check rank-local results before adding any synchronization. If TP2 diverges,
+Both ranks plan independently. Before committing a greedy grammar batch,
+each rank checks that live accept indices form a contiguous prefix of
+its own row. TP2 gathers the candidate tree, lengths, live predictions and
+per-row error flags. Both ranks reject mismatches and out-of-range indices,
+even identical invalid indices. This adds a collective and a host synchronization
+outside the target forward graph. It never replaces one rank's output with
+the other's. Use the eager trace to compare the packed masks too. If TP2 diverges,
 compare proposal IDs and lengths first, then masks, target argmax and accepted
 indices at the first failing step. Distinguish a planner disagreement from a
 target prediction difference. The greedy HIP broadcast in `eagle_utils.py`
@@ -113,15 +129,22 @@ require static verification because the original model confidence describes
 the draft before merging. Sampled batches use the native path.
 
 NGRAM supports BFS with both breadths set to one and no external corpus.
-The corpus pads a short path with zero-valued root children. Infer the depth
-from the ancestor mask. Treat a single zero child as a miss, since it cannot
-be distinguished from padding. The target can still emit zero. Rebuild each
-eligible row and its mask together before staging. Both CPU grammar traversal
+Breadth applies to each trie anchor. The merged result can have siblings.
+Keep those edges intact and apply the remaining budget by path depth.
+The corpus pads a short path with zero-valued root children. A trailing
+zero child of the root is ambiguous, so leave it to the target. Preserve
+zero IDs deeper in the tree. A contiguous chain ends at a node whose
+ancestor mask includes every preceding node. Preserve an in-budget full
+tree. For a short chain, replay the corpus prefix on a fork and extend
+only after the last legal token. Both CPU grammar traversal
 and device verification then derive links from the same mask. Rows without
-an active matcher retain the original corpus result.
+an active matcher retain the original corpus result. For multi-request CUDA
+batches the worker scatters the compact tree rows into one full attention
+mask. Preserve the explicit mask even for linear trees when comparing
+deterministic decoding across graph settings.
 
 Use the same weights, precision, whitespace policy and verification width for
 each native and combined pair. Confirm positive grammar proposal counts and
 compare greedy token IDs and finish reasons. Check streaming text and usage
 counts separately at each concurrency. Exclude mismatched trials from speed
-claims. The combined path currently requires CUDA TP1.
+claims. Mixed block and NGRAM drafts currently require CUDA TP1.

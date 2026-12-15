@@ -1,7 +1,8 @@
 # GaaD baselines and verification (SGLang #57870)
 
-Use a dedicated Linux CUDA instance and the same checkout for the client and server.
-The checks exercise T1, T2, MTP/EAGLE3, static DFlash/DSpark and linear NGRAM.
+Use a dedicated Linux instance and the same checkout for the client and server.
+For Ascend TP1/TP2 see [Ascend acceptance](#tp2-diagnostics-and-ascend-acceptance).
+The checks exercise T1, T2, MTP/EAGLE3, static DFlash/DSpark and breadth-one NGRAM.
 Collect the original baselines before enabling the model-assisted GaaD flag. See the
 [integration notes](integration.md) for the worker and scheduler dependencies.
 
@@ -57,6 +58,10 @@ Rows use a byte vocabulary and a fixed JSON prefix with compact or flexible
 whitespace. A second case corrupts the first model token. Width includes the
 root and can cap a longer model prefix in this isolated sweep.
 
+`worker_median_us` times the combined read, first jump, planning and staging
+path used for host planning. Overlapped CUDA NEXTN/EAGLE uses device prefix
+merging instead. Measure that path on the server. Compare the host path with `median_us.total`
+on the same device. This microbenchmark excludes model execution.
 `median_us` reports wall time per batch for reading model IDs, planning,
 staging padded IDs and lengths, and the full round trip. Device transfers
 include synchronization. CPU timings include tensor conversion only for the
@@ -238,7 +243,7 @@ The comparator requires explicit LM head precision in both captures. Older
 captures without this field remain diagnostic evidence and should be reviewed
 alongside their recorded launch arguments.
 
-## CUDA TP1 concurrency diagnostics
+## TP1 concurrency diagnostics
 
 Use the same weights, settings and prompt order with and without
 `--speculative-gaad`. Use a dedicated graph-off service for each trace.
@@ -263,7 +268,7 @@ python benchmark/gaad/trace_tp.py diff "$RUNS/eagle3-trace" "$RUNS/eagle3-diag/g
     "$RUNS/eagle3-gaad-trace" "$RUNS/eagle3-gaad-diag/greedy.json"
 ```
 
-Use the corresponding server arguments for MTP, linear NGRAM, static DFlash
+Use the corresponding server arguments for MTP, breadth-one NGRAM, static DFlash
 or static DSpark. The comparator aligns by output token position even when
 the two acceptance lengths differ. At the first divergence it shows the
 retained token, candidate row, verify slot, mask digest and two highest
@@ -271,6 +276,15 @@ finite post-mask scores where available. Position zero comes from prefill.
 The queue duration is per request. Mask construction and result resolution
 are host wall times per batch, repeated on each row. Tracing synchronizes
 device work. Exclude traces from all performance measurements.
+
+To locate a difference shared by both speculative variants, also run
+`trace_tp.py serve` on TP1 with just the target and parser, dropping all
+speculative options. Use `--expect plain` in the client. Keep a separate
+directory per configuration. Run `diff` first with plain as reference and
+native as candidate, then with native as reference and GaaD as candidate.
+At the first different token the prefixes are still identical. Compare the
+mask hashes before interpreting the top two post-mask scores. The trace
+cannot establish which layer produced a numerical difference.
 
 ## Formal paired measurements
 
@@ -305,7 +319,7 @@ use. A graph-enabled service that ran only eager batches fails this check.
 The counters establish that some decode passes used graphs. They do not
 establish full graph coverage. Inspect both counts before interpreting results.
 
-## Static DFlash, static DSpark and linear NGRAM
+## Static DFlash, static DSpark and breadth-one NGRAM
 
 Use one supported target, matching draft checkpoint and tool parser per pair.
 Set `TARGET` and `mode` in both terminals. Set `PARSER` in the server terminal
@@ -359,22 +373,27 @@ and sgl-kernel-npu environment. Replace the CUDA inventory and availability
 checks with the following commands and record the CANN version from the image.
 
 ```bash
+mkdir -p "$RUNS"
 npu-smi info > "$RUNS/npu.txt"
 python -c 'import sglang, torch, torch_npu, xgrammar; print(sglang.__file__, torch.__version__, torch_npu.__version__); assert torch.npu.device_count() >= 2'
 python -c 'from sgl_kernel_npu.operators.speculative import build_tree, verify_tree_greedy; from sgl_kernel_npu.operators.sampler import apply_token_bitmask'
 python -m pip list | grep -Ei '^(torch|torch[-_]npu|sglang|sgl[-_]kernel[-_]npu|xgrammar|transformers) ' > "$RUNS/packages.txt"
-set -o pipefail
+set -eo pipefail
+python test/manual/spec/test_gaad_verify.py -v 2>&1 | tee "$RUNS/verify-tp1.log"
 torchrun --standalone --nproc-per-node=2 test/manual/spec/test_gaad_verify.py -v 2>&1 | tee "$RUNS/verify-tp2.log"
 ```
 
-Use three draft steps as on CUDA. Redefine `common` in the server terminal.
+Use three draft steps as on CUDA. Test TP1 first, then TP2 on two visible
+logical NPU devices. Set `TP` in both terminals. Use distinct output roots
+per chip, TP size, model, graph setting and trial. Redefine `common` in the server terminal.
 For CUDA TP2 diagnostics keep the original CUDA flags with TP set to 2.
 First collect the plain reference with these same TP2 settings. Use the
 ordinary launch commands and client function above for performance.
 
 ```bash
+TP=2
 common=(--host 127.0.0.1 --port 30000 --grammar-backend xgrammar --enable-metrics
-        --random-seed 1 --disable-radix-cache --tp-size 2 --device npu
+        --random-seed 1 --disable-radix-cache --tp-size "$TP" --device npu
         --attention-backend ascend --dtype bfloat16 --context-length 2048
         --max-running-requests 16 --chunked-prefill-size 1024
         --disable-decode-cuda-graph --disable-prefill-cuda-graph)
@@ -389,25 +408,26 @@ dense greedy verification with both graphs disabled, a dedicated server with no
 other traffic, no retractions and a single prefill token per request.
 
 ```bash
-# Server terminal, one model at a time
-python benchmark/gaad/trace_tp.py serve "$RUNS/eagle3-trace" "${common[@]}" \
+# Server terminal, one model at a time. For native runs omit
+# --speculative-gaad and use a separate output directory.
+python benchmark/gaad/trace_tp.py serve "$RUNS/eagle3-gaad-trace" "${common[@]}" --speculative-gaad \
     --model-path "$EAGLE_TARGET" --tool-call-parser qwen --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path "$EAGLE_DRAFT" "${chain[@]}"
 
-python benchmark/gaad/trace_tp.py serve "$RUNS/mtp-trace" "${common[@]}" \
+python benchmark/gaad/trace_tp.py serve "$RUNS/mtp-gaad-trace" "${common[@]}" --speculative-gaad \
     --model-path "$MTP_MODEL" --tool-call-parser qwen3_coder --speculative-algorithm NEXTN \
     --speculative-draft-model-path "$MTP_MODEL" "${chain[@]}"
 ```
 
 ```bash
 # Client terminal, set mode to match the diagnostic server
-mode=eagle3
+mode=eagle3-gaad
 python benchmark/gaad/check_greedy.py --expect "$mode" --out "$RUNS/$mode-diag" \
-    --reference "$RUNS/$mode-plain/greedy.json"
+    --expect-device npu --expect-tp-size "$TP"
 python benchmark/gaad/trace_tp.py check "$RUNS/$mode-trace" "$RUNS/$mode-diag/greedy.json"
 ```
 
-Repeat with `mode=mtp` on a supported checkpoint. Keep separate references if
+Repeat with `mode=mtp-gaad` on a supported checkpoint. Keep separate references if
 the Ascend model or settings change. The check requires a matching request ID,
 step count, root, complete candidate row, packed mask SHA-256, actual target
 argmax, active accept indices, token run and grammar-retained prefix on both ranks.
@@ -417,5 +437,41 @@ trace synchronizes device results and checks the linear path through the bonus.
 It does not compare full logits. A worker that bypasses the eager accept path or
 dense sampler cannot pass this trace. Never time the traced server.
 
-The TP2 diagnostic currently covers the original model draft paths only.
-The mixed-draft flag requires CUDA TP1.
+For NPU TP2, the mixed worker compares the candidate tree and live accept
+path across ranks before committing a greedy grammar batch. A mismatch or
+malformed linear path raises on both ranks with the first failing batch row.
+The manual test injects a rank-local mismatch and a shared invalid index.
+This collective is part of the runtime cost. The trace
+additionally checks the mask digest and per-slot argmax. It does not
+broadcast rank 0 decisions to hide discrepancies.
+
+### Ascend graph replay
+
+Use the ordinary untraced server with the same arguments, replacing
+`python benchmark/gaad/trace_tp.py serve DIR` with
+`python -m sglang.launch_server`. Keep the physical width fixed. Run
+once with both graphs off, then restart without
+`--disable-decode-cuda-graph` while keeping prefill graphs off. The
+existing graph runner captures the model forward. CPU planning and the
+TP2 consistency check stay outside that graph. Use a fresh result root.
+
+```bash
+# Client terminal. Repeat with phase=graph after restarting the server.
+mode=mtp-gaad
+phase=eager
+out="$RUNS/$mode-$phase"
+python benchmark/gaad/check_greedy.py --expect "$mode" --expect-device npu \
+    --expect-tp-size "$TP" --record-graphs --out "$out"
+python benchmark/gaad/check_greedy.py --expect "$mode" --expect-device npu \
+    --expect-tp-size "$TP" --record-graphs --concurrency 16 --out "$out/parallel"
+
+# After both phases
+python benchmark/gaad/summarize.py --graph-pair "$RUNS/$mode-eager" "$RUNS/$mode-graph"
+```
+
+The serving metric uses the shared name `decode_cuda_graph` on both backends.
+The check fails if graph replay is absent, if an eager run reports replay,
+or if other captured settings or token IDs differ. Record the actual
+graph and eager counts, including any fallback. For timed trials also run
+the three-way comparison in **Formal paired measurements**, keeping
+the NPU device, TP size, attention backend and graph setting fixed.
