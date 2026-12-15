@@ -140,7 +140,9 @@ class TestGrammarVerify(CustomTestCase):
             has_grammar=True,
             reqs=[
                 SimpleNamespace(
-                    output_ids=[ROOT], sampling_params=SimpleNamespace(max_new_tokens=n)
+                    output_ids=[ROOT],
+                    inflight_steps=1,
+                    sampling_params=SimpleNamespace(max_new_tokens=n),
                 )
                 for n in (17, 4, 2, 5)
             ],
@@ -185,6 +187,12 @@ class TestGrammarVerify(CustomTestCase):
         tree = HostVerifyTree.from_device(
             verify.retrieve_next_token, verify.retrieve_next_sibling, candidates
         )
+        self.assertIsNone(original.host_tree)
+        self.assertIsNotNone(verify.host_tree)
+        for host, copied in zip(
+            verify.host_tree.resolve(), tree.resolve(), strict=True
+        ):
+            torch.testing.assert_close(host, copied)
         mask = build_verify_grammar_mask(
             grammars=grammars + [None], tree=tree, vocab_size=VOCAB_SIZE, device=device
         )

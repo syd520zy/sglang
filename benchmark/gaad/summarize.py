@@ -44,11 +44,14 @@ def serving_report(path, run, concurrency):
 
 
 def check_streams(reference, candidate, path):
+    differences = []
     for key in ("generated_texts", "output_lens"):
         pairs = zip(reference[key], candidate[key], strict=True)
         diffs = [i for i, (left, right) in enumerate(pairs) if left != right]
         if diffs:
-            raise ValueError(f"{path}: streaming {key} differ at rows {diffs}")
+            differences.append(f"{key} differ at rows {diffs}")
+    if differences:
+        raise ValueError(f"{path}: streaming " + ", ".join(differences))
 
 
 def load_run(path):
@@ -84,7 +87,47 @@ def load_run(path):
     return run
 
 
-def summarize(paths, references=None):
+def load_parallel(path, serial, seen):
+    """Verify that each timed run has its own matching concurrent ID capture."""
+    parallel = json.loads(
+        (path / "parallel" / "greedy.json").read_text(encoding="utf-8")
+    )
+    if serial.get("concurrency", 1) != 1 or parallel.get("concurrency") != 16:
+        raise ValueError(f"{path}: expected serial and concurrency-16 captures")
+    if not isinstance(serial["server"].get("enable_deterministic_inference"), bool):
+        raise ValueError(f"{path}: missing deterministic inference setting")
+    if (
+        serial["server"] != parallel["server"]
+        or serial["requests"] != parallel["requests"]
+    ):
+        raise ValueError(f"{path}: parallel server settings or workload changed")
+    for run in (serial, parallel):
+        counts = run.get("decode_passes", {})
+        graphs = counts.get("decode_cuda_graph", -1)
+        eager = counts.get("decode_none", -1)
+        if min(graphs, eager) < 0 or graphs + eager == 0:
+            raise ValueError(f"{path}: missing or reset decode counters")
+        disabled = run["server"].get("disable_decode_cuda_graph")
+        if not isinstance(disabled, bool) or (graphs > 0) == disabled:
+            raise ValueError(
+                f"{path}: observed graph use disagrees with requested mode"
+            )
+        if len(run["results"]) != len(run["requests"]):
+            raise ValueError(f"{path}: incomplete greedy capture")
+        for row in run["results"]:
+            if not row["rid"] or row["rid"] in seen:
+                raise ValueError(f"{path}: missing or repeated request ID")
+            seen.add(row["rid"])
+            if (row["spec_verify_ct"] > 0) != bool(
+                run["server"]["speculative_algorithm"]
+            ):
+                raise ValueError(f"{path}: unexpected speculative verification count")
+    return parallel
+
+
+def summarize(paths, references=None, *, formal=False):
+    if formal and (len(paths) < 3 or not references):
+        raise ValueError("Formal comparison requires at least three paired trials")
     if references and len(references) != len(paths):
         raise ValueError("Provide one reference directory per candidate trial")
     all_paths = paths + (references or [])
@@ -92,6 +135,9 @@ def summarize(paths, references=None):
         raise ValueError("Each trial needs a distinct directory")
     reference = None
     baseline = None
+    first_parallel = None
+    seen = set()
+    first_streams = {}
     trials = {1: [], 16: []}
     changes = {1: [], 16: []}
     for index, path in enumerate(paths):
@@ -107,13 +153,31 @@ def summarize(paths, references=None):
         if references:
             base = references[index]
             paired = load_run(base)
+            if formal and (
+                run["server"].get("speculative_gaad") is not True
+                or paired["server"].get("speculative_gaad") is not False
+            ):
+                raise ValueError(
+                    "Formal trials require GaaD enabled only on the candidate"
+                )
             if baseline is not None and paired["server"] != baseline["server"]:
                 raise ValueError(f"{base}: reference configuration changed")
             baseline = paired
             compare(paired, run)
+            if formal:
+                parallel = load_parallel(path, run, seen)
+                control_parallel = load_parallel(base, paired, seen)
+                compare(control_parallel, parallel)
+                if first_parallel is not None:
+                    compare(first_parallel, parallel)
+                first_parallel = parallel
         for concurrency, values in trials.items():
             filename = f"c{concurrency}.jsonl"
             report = serving_report(path / filename, run, concurrency)
+            if formal:
+                first = first_streams.setdefault(concurrency, report)
+                if index:
+                    check_streams(first, report, path / filename)
             if references:
                 control = serving_report(base / filename, paired, concurrency)
                 check_streams(control, report, path / filename)
@@ -139,5 +203,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--references", nargs="+", type=Path)
+    parser.add_argument(
+        "--formal",
+        action="store_true",
+        help="Require three or more paired trials and concurrent ID captures",
+    )
     args = parser.parse_args()
-    summarize(args.paths, args.references)
+    summarize(args.paths, args.references, formal=args.formal)

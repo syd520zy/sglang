@@ -465,12 +465,14 @@ def build_eagle_verify_input(
     # For top-k 1 the parent and score indices are constant. Keep the physical
     # window and KV allocation intact when replacing the target-vocabulary IDs.
     staged = None
+    host_tree = None
     if use_gaad and batch.has_grammar:
         from sglang.srt.speculative.gaad_adapter import plan_model_batch
 
         plan = plan_model_batch(batch, draft_tokens, topk=topk, width=num_draft_tokens)
         if plan is not None:
             staged = plan.stage(device=draft_tokens.device)
+            host_tree = plan.host_tree(batch)
             draft_tokens = staged.tokens
             draft_probs = None
 
@@ -559,6 +561,7 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+        host_tree=host_tree,
     )
 
 
@@ -758,15 +761,13 @@ def run_eagle_verify(
         )
 
     # Must stay ahead of the target verify launch below.
-    host_tree = (
-        HostVerifyTree.from_device(
+    host_tree = verify_input.host_tree if verify.needs_host_tree else None
+    if verify.needs_host_tree and host_tree is None:
+        host_tree = HostVerifyTree.from_device(
             verify_input.retrieve_next_token,
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if verify.needs_host_tree
-        else None
-    )
 
     # Run target verify batch in the main compute stream (GPU compute).
     # Metadata init is skipped iff cuda-graph already ran load_batch —

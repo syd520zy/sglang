@@ -150,13 +150,21 @@ in ms. These are diagnostics from the correctness pass, including cold requests.
 ```bash
 measure_gaad_baseline() {
     local out="$RUNS/$1" mode="$2" model="$3" concurrency
+    local -a capture_args=()
     shift 3
-    python benchmark/gaad/check_greedy.py --expect "$mode" --out "$out" "$@" || return 1
+    if [[ ${FORMAL:-0} == 1 ]]; then
+        capture_args+=(--record-graphs)
+    fi
+    python benchmark/gaad/check_greedy.py --expect "$mode" --out "$out" "${capture_args[@]}" "$@" || return 1
+    if [[ ${FORMAL:-0} == 1 ]]; then
+        python benchmark/gaad/check_greedy.py --expect "$mode" --out "$out/parallel" \
+            --record-graphs --concurrency 16 || return 1
+    fi
     for concurrency in 1 16; do
         python -m sglang.benchmark.serving --backend sglang-oai-chat \
             --base-url http://127.0.0.1:30000 --model "$model" \
             --dataset-name openai --dataset-path "$out/json-schema.jsonl" \
-            --num-prompts 64 --warmup-requests 2 --disable-ignore-eos \
+            --num-prompts 64 --warmup-requests "$((concurrency > 2 ? concurrency : 2))" --disable-ignore-eos \
             --max-concurrency "$concurrency" --output-details \
             --output-file "$out/c$concurrency.jsonl" || return 1
     done
@@ -229,6 +237,73 @@ rest of the model stays in BF16. Never replace a failing pair with this control.
 The comparator requires explicit LM head precision in both captures. Older
 captures without this field remain diagnostic evidence and should be reviewed
 alongside their recorded launch arguments.
+
+## CUDA TP1 concurrency diagnostics
+
+Use the same weights, settings and prompt order with and without
+`--speculative-gaad`. Use a dedicated graph-off service for each trace.
+The diagnostic launcher records only requests from `check_greedy.py`.
+Do not mix a serial pass or other traffic into this service.
+
+```bash
+# Server terminal. Repeat with tag=eagle3-gaad after stopping the first server.
+tag=eagle3
+flag=()
+if [[ $tag == *-gaad ]]; then flag+=(--speculative-gaad); fi
+python benchmark/gaad/trace_tp.py serve "$RUNS/$tag-trace" "${common[@]}" \
+    --model-path "$EAGLE_TARGET" --tool-call-parser qwen --speculative-algorithm EAGLE3 \
+    --speculative-draft-model-path "$EAGLE_DRAFT" "${chain[@]}" "${flag[@]}"
+
+# Client terminal. Set tag to the running server's mode.
+python benchmark/gaad/check_greedy.py --expect "$tag" --concurrency 16 --out "$RUNS/$tag-diag"
+python benchmark/gaad/trace_tp.py check "$RUNS/$tag-trace" "$RUNS/$tag-diag/greedy.json"
+
+# Once both captures are available
+python benchmark/gaad/trace_tp.py diff "$RUNS/eagle3-trace" "$RUNS/eagle3-diag/greedy.json" \
+    "$RUNS/eagle3-gaad-trace" "$RUNS/eagle3-gaad-diag/greedy.json"
+```
+
+Use the corresponding server arguments for MTP, linear NGRAM, static DFlash
+or static DSpark. The comparator aligns by output token position even when
+the two acceptance lengths differ. At the first divergence it shows the
+retained token, candidate row, verify slot, mask digest and two highest
+finite post-mask scores where available. Position zero comes from prefill.
+The queue duration is per request. Mask construction and result resolution
+are host wall times per batch, repeated on each row. Tracing synchronizes
+device work. Exclude traces from all performance measurements.
+
+## Formal paired measurements
+
+Use a fresh server per configuration and trial, with metrics enabled and no
+other traffic. In the client terminal set `FORMAL=1` before calling
+`measure_gaad_baseline`. Collect plain, native and combined runs in each
+trial directory. The additional 16-client capture saves raw token IDs and
+finish reasons in `parallel/greedy.json` before timing. Each capture records
+the delta of the server's decode graph and eager forward counters.
+
+Run the graph-off configuration first. For the graph-on pair, rebuild
+`common` without `--disable-decode-cuda-graph`, keeping prefill graphs off.
+Use separate run roots for those pairs. Keep a third independent control
+with both `--attention-backend triton` and `--enable-deterministic-inference`
+if investigating numerical differences. Compare each mode only against
+its matching control. Keep failed runs for diagnosis.
+
+```bash
+# Example after three independent runs for one configuration
+root=/workspace/gaad-results/graph-off
+mode=mtp
+python benchmark/gaad/summarize.py --formal "$root"/trial-{01,02,03}/"$mode-gaad" \
+    --references "$root"/trial-{01,02,03}/"$mode"
+python benchmark/gaad/summarize.py --formal "$root"/trial-{01,02,03}/"$mode-gaad" \
+    --references "$root"/trial-{01,02,03}/"$mode-plain"
+```
+
+Formal mode requires a mixed GaaD candidate and a native or plain control
+with GaaD disabled. It checks independent request IDs, paired output IDs at both client
+concurrencies, stream text and usage lengths across trials, and actual graph
+use. A graph-enabled service that ran only eager batches fails this check.
+The counters establish that some decode passes used graphs. They do not
+establish full graph coverage. Inspect both counts before interpreting results.
 
 ## Static DFlash, static DSpark and linear NGRAM
 

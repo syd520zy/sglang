@@ -30,6 +30,29 @@ class DraftBatch(msgspec.Struct, frozen=True):
     width: int
     vocab_size: int
 
+    def host_tree(self, batch: ScheduleBatch) -> HostVerifyTree | None:
+        """Reuse the committed roots and CPU plan for grammar traversal."""
+        from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+
+        # With early grammar retirement the final output token is the root.
+        # A launch without a committed root must use the device tree instead.
+        if any(not req.output_ids or req.inflight_steps > 1 for req in batch.reqs):
+            return None
+        tokens = np.zeros((len(self.rows), self.width), dtype=np.int64)
+        lengths = np.empty(len(self.rows), dtype=np.int64)
+        for i, (req, row) in enumerate(zip(batch.reqs, self.rows, strict=True)):
+            n = len(row.token_ids)
+            tokens[i, 0] = req.output_ids[-1]
+            tokens[i, 1 : n + 1] = row.token_ids
+            lengths[i] = n
+        links = np.arange(1, self.width + 1, dtype=np.int64)
+        children = np.where(links <= lengths[:, None], links, -1)
+        return HostVerifyTree.from_host(
+            torch.from_numpy(children),
+            torch.from_numpy(np.full_like(children, -1)),
+            torch.from_numpy(tokens),
+        )
+
     def stage(self, *, device: torch.device, pad_token: int = 0) -> DeviceDraft:
         if not 0 <= pad_token < self.vocab_size:
             raise ValueError("Padding must be a legal embedding index")
@@ -221,6 +244,10 @@ def merge_ngram_drafts(
     rows = tokens.reshape(bs, -1)
     width = rows.shape[1]
     trees = mask.reshape(bs, width, width)
+    # A breadth-one BFS stores the chain first, followed by root children.
+    # Each chain edge marks the preceding node on the first subdiagonal.
+    depths = trees.diagonal(offset=-1, axis1=1, axis2=2).sum(axis=1)
+    triangle = None
     for i, req in enumerate(batch.reqs):
         matcher = active_matcher(info.grammars[i])
         remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
@@ -228,7 +255,7 @@ def merge_ngram_drafts(
             continue
         # fillResult pads with zero-valued children of the root. A singleton
         # zero is ambiguous, so conservatively leave that choice to the target.
-        depth = int(trees[i].sum(axis=1).max()) - 1
+        depth = int(depths[i])
         if depth == 1 and rows[i, 1] == 0:
             depth = 0
         draft = rows[i, 1 : depth + 1].tolist()
@@ -240,17 +267,23 @@ def merge_ngram_drafts(
             draft_tokens=draft,
         )
         n = len(plan.token_ids)
-        rows[i, 1 : n + 1] = plan.token_ids
-        rows[i, n + 1 :] = 0
-        # Unreachable slots attend only to themselves, as in standalone GaaD.
-        trees[i].fill(False)
-        np.fill_diagonal(trees[i], True)
-        trees[i, : n + 1, : n + 1] = np.tri(n + 1, dtype=bool)
-        logger.debug(
-            "GaaD NGRAM draft: width=%d depth=%d valid=%d grammar=%d",
-            width,
-            depth,
-            n,
-            sum(plan.from_grammar),
-        )
+        if plan.token_ids != tuple(draft):
+            rows[i, 1 : n + 1] = plan.token_ids
+            rows[i, n + 1 :] = 0
+        # Short rows must lose the corpus's root-to-padding edges even if
+        # there was no change in the prefix. Full chains need no mask edits.
+        if n < width - 1 or depth < n:
+            if triangle is None:
+                triangle = np.tri(width, dtype=trees.dtype)
+            trees[i, : n + 1] = triangle[: n + 1]
+            trees[i, n + 1 :] = 0
+            np.fill_diagonal(trees[i, n + 1 :, n + 1 :], 1)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "GaaD NGRAM draft: width=%d depth=%d valid=%d grammar=%d",
+                width,
+                depth,
+                n,
+                sum(plan.from_grammar),
+            )
     return tokens, mask

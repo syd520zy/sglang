@@ -1,10 +1,12 @@
-"""Check two scheduler ranks offline without broadcasting or changing their decisions."""
+"""Inspect a CUDA TP1 divergence or check TP2 agreement without broadcasting."""
 
 import argparse
 import hashlib
 import json
+import math
 import os
 from collections import Counter, defaultdict, deque
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
@@ -30,8 +32,9 @@ def capture_verify(batch, verify_input, mask, target, accept):
 
 
 def trace_scheduler(
-    server_args, port_args, gpu_id, tp_rank, *args, directory, **kwargs
+    server_args, port_args, gpu_id, tp_rank, *args, directory, single_rank, **kwargs
 ):
+    import time
     from unittest.mock import patch
 
     from sglang.srt.managers.scheduler import run_scheduler_process
@@ -49,11 +52,79 @@ def trace_scheduler(
     pending = defaultdict(deque)
     steps = Counter()
     current_mask = None
+    mask_us = 0
 
     def trace_mask(**kwargs):
-        nonlocal current_mask
+        nonlocal current_mask, mask_us
+        start = time.perf_counter_ns()
         current_mask = original_mask(**kwargs)
+        mask_us = (time.perf_counter_ns() - start) / 1000
         return current_mask
+
+    # Only the eager TP1 diagnostic reads logits. An accept can span several
+    # output positions, and its local slots need not be the same across runs.
+    step_type = sampling_pipeline.VerifyStep
+    original_adjust = step_type.adjust
+    original_commit = step_type.commit
+    observations = {}
+
+    def trace_adjust(step, logits_output, **kwargs):
+        nonlocal current_mask
+        current_mask = None
+        logits, info = original_adjust(step, logits_output, **kwargs)
+        if current_mask is None or step.batch.forward_mode.is_idle():
+            return logits, info
+        if not info.facts.all_greedy:
+            raise RuntimeError("TP1 diagnostics require greedy requests")
+        drafts = step.rows.draft_tokens
+        bs, width = drafts.shape
+        masks = current_mask.vocab_mask.reshape(bs, width, -1).cpu().numpy()
+        scores, ids = logits.reshape(bs, width, -1).topk(2, dim=-1)
+        observations[id(step)] = (
+            drafts.tolist(),
+            masks,
+            scores.tolist(),
+            ids.tolist(),
+            mask_us,
+        )
+        return logits, info
+
+    def trace_commit(step, accept, **kwargs):
+        accept = original_commit(step, accept, **kwargs)
+        observation = observations.pop(id(step), None)
+        if observation is None:
+            return accept
+        drafts, masks, scores, ids, elapsed = observation
+        width = len(drafts[0])
+        indices = accept.accept_rows().tolist()
+        counts = accept.accept_lens.tolist()
+        for i, req in enumerate(step.batch.reqs):
+            if not (req.rid or "").startswith("gaad-check-"):
+                continue
+            slots = [idx - i * width for idx in indices[i][: counts[i]]]
+            if any(slot < 0 or slot >= width for slot in slots):
+                raise ValueError("Accept path crossed a request boundary")
+            pending[req.rid].append(
+                {
+                    "candidates": drafts[i],
+                    "slots": slots,
+                    "batch_mask_host_us": elapsed,
+                    "positions": [
+                        {
+                            "mask_sha256": hashlib.sha256(
+                                masks[i, slot].tobytes()
+                            ).hexdigest(),
+                            "top2": [
+                                [token, score]
+                                for token, score in zip(ids[i][slot], scores[i][slot])
+                                if math.isfinite(score)
+                            ],
+                        }
+                        for slot in slots
+                    ],
+                }
+            )
+        return accept
 
     def trace_accept(batch, logits, sampling_info, **kwargs):
         nonlocal current_mask
@@ -95,7 +166,9 @@ def trace_scheduler(
         ):
             return original(processor, result, batch)
         active = processor._rows_still_in_batch(batch)
+        start = time.perf_counter_ns()
         retained = original(processor, result, batch)
+        resolve_us = (time.perf_counter_ns() - start) / 1000
         stride = _get_speculative_output_stride(result)
         for i, req in enumerate(batch.reqs):
             if not (req.rid or "").startswith("gaad-check-"):
@@ -118,6 +191,9 @@ def trace_scheduler(
                 "retained": retained[i],
                 "device": device,
             }
+            if single_rank:
+                record["queue_ms"] = req.time_stats.get_queueing_time() * 1000
+                record["batch_resolve_host_us"] = resolve_us
             print(json.dumps(record), file=log)
         return retained
 
@@ -125,9 +201,16 @@ def trace_scheduler(
     with (
         path.open("x", encoding="utf-8", buffering=1) as log,
         patch.object(sampling_pipeline, "build_verify_grammar_mask", trace_mask),
-        patch.object(eagle_worker_common, "accept_draft_tree", trace_accept),
+        ExitStack() as hooks,
         patch.object(SchedulerBatchResultProcessor, "resolve_output_ids", trace),
     ):
+        if single_rank:
+            hooks.enter_context(patch.object(step_type, "adjust", trace_adjust))
+            hooks.enter_context(patch.object(step_type, "commit", trace_commit))
+        else:
+            hooks.enter_context(
+                patch.object(eagle_worker_common, "accept_draft_tree", trace_accept)
+            )
         run_scheduler_process(server_args, port_args, gpu_id, tp_rank, *args, **kwargs)
 
 
@@ -141,24 +224,29 @@ def serve(directory, argv):
     args = prepare_server_args(argv)
     args.resolve_once()
     cfg = resolving_view(args)
-    if (cfg.nnodes, cfg.tp_size, cfg.dp_size, cfg.pp_size) != (1, 2, 1, 1):
-        raise ValueError("Use single-node TP2 with DP=PP=1")
+    single_rank = cfg.tp_size == 1 and cfg.device == "cuda"
+    if (cfg.nnodes, cfg.dp_size, cfg.pp_size) != (1, 1, 1) or not (
+        single_rank or cfg.tp_size == 2
+    ):
+        raise ValueError("Use single-node CUDA TP1 or TP2 with DP=PP=1")
     if not cfg.disable_decode_cuda_graph or not cfg.disable_prefill_cuda_graph:
         raise ValueError(
             "Disable prefill and decode graphs for eager verification traces"
         )
-    if (
-        cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "NEXTN")
-        or cfg.speculative_eagle_topk != 1
-    ):
-        raise ValueError("Expected linear MTP or EAGLE3")
+    supported = {"EAGLE", "EAGLE3", "NEXTN"}
+    if single_rank:
+        supported.update(("DFLASH", "DSPARK", "NGRAM"))
+    if cfg.speculative_algorithm not in supported or cfg.speculative_eagle_topk != 1:
+        raise ValueError("Expected a supported linear speculative algorithm")
     from sglang.srt.entrypoints.http_server import launch_server
 
     directory.mkdir(parents=True, exist_ok=False)
     try:
         launch_server(
             args,
-            run_scheduler_process_func=partial(trace_scheduler, directory=directory),
+            run_scheduler_process_func=partial(
+                trace_scheduler, directory=directory, single_rank=single_rank
+            ),
         )
     finally:
         kill_process_tree(os.getpid(), include_parent=False)
@@ -185,9 +273,105 @@ def check_device(row):
         raise ValueError(f"Inconsistent linear verification: {row}")
 
 
+def aligned_trace(directory, run):
+    """Align by emitted token offset, including the prefill token at offset zero."""
+    if run["server"]["tp_size"] != 1 or not run["results"]:
+        raise ValueError("Expected a nonempty TP1 capture")
+    traces = defaultdict(list)
+    with (directory / "rank0.jsonl").open(encoding="utf-8") as log:
+        for line in log:
+            row = json.loads(line)
+            traces[row["rid"]].append(row)
+    aligned = []
+    for result in run["results"]:
+        rows = traces.pop(result["rid"], [])
+        if not rows or len(rows) != result["spec_verify_ct"]:
+            raise ValueError(f"Missing verify steps for {result['rid']}")
+        output = [rows[0]["root"]]
+        positions = [{"step": 0, "token": output[0]}]
+        for i, row in enumerate(rows, 1):
+            data = row["device"]
+            retained = row["retained"]
+            if (
+                not data
+                or row["step"] != i
+                or not retained
+                or row["root"] != output[-1]
+                or row["verify"][: len(retained)] != retained
+                or len(data["slots"]) != len(row["verify"])
+                or len(data["positions"]) != len(row["verify"])
+            ):
+                raise ValueError(
+                    f"Incomplete verify trace for {result['rid']} step {i}"
+                )
+            for j, token in enumerate(retained):
+                positions.append(
+                    dict(
+                        data["positions"][j],
+                        step=i,
+                        token=token,
+                        slot=data["slots"][j],
+                        candidates=data["candidates"],
+                        batch_mask_host_us=data["batch_mask_host_us"],
+                        queue_ms=row["queue_ms"],
+                        batch_resolve_host_us=row["batch_resolve_host_us"],
+                    )
+                )
+            output.extend(retained)
+        n = len(result["output"])
+        if (
+            n <= len(output) - len(rows[-1]["retained"])
+            or output[:n] != result["output"]
+        ):
+            raise ValueError(f"Trace does not reproduce {result['rid']}")
+        aligned.append(positions[:n])
+    if traces:
+        raise ValueError("Unexpected request IDs in the diagnostic run")
+    return aligned
+
+
+def diff(directory, reference, other_directory, candidate):
+    from itertools import zip_longest
+
+    from check_greedy import check_settings
+
+    left, right = [
+        json.loads(p.read_text(encoding="utf-8")) for p in (reference, candidate)
+    ]
+    check_settings(left, right)
+    if len(left["requests"]) != len(left["results"]):
+        raise ValueError("Incomplete reference")
+    pairs = zip(
+        aligned_trace(directory, left),
+        aligned_trace(other_directory, right),
+        strict=True,
+    )
+    mismatches = 0
+    for i, (a, b) in enumerate(pairs):
+        x, y = left["results"][i], right["results"][i]
+        if x["prompt"] != y["prompt"]:
+            raise ValueError(f"Case {i}: prompt IDs differ")
+        for pos, (u, v) in enumerate(zip_longest(a, b)):
+            if u is None or v is None or u["token"] != v["token"]:
+                print(json.dumps(dict(case=i, offset=pos, reference=u, candidate=v)))
+                mismatches += 1
+                break
+        else:
+            if x["finish"] != y["finish"]:
+                print(f"Case {i}: finish reasons differ")
+                mismatches += 1
+    print(f"TP1 mismatches: {mismatches}/{len(left['results'])}")
+    if mismatches:
+        raise SystemExit(1)
+
+
 def check(directory, greedy):
     run = json.loads(greedy.read_text(encoding="utf-8"))
     server = run["server"]
+    if server["tp_size"] == 1:
+        aligned = aligned_trace(directory, run)
+        print(f"Reconstructed {len(aligned)} TP1 responses")
+        return
     if server["tp_size"] != 2 or not run["results"]:
         raise ValueError("Expected a nonempty TP2 run")
     if (
@@ -247,13 +431,15 @@ def check(directory, greedy):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve", "check"))
+    parser.add_argument("action", choices=("serve", "check", "diff"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.action == "serve":
         serve(options.directory, options.args)
-    elif len(options.args) == 1:
+    elif options.action == "diff" and len(options.args) == 3:
+        diff(options.directory, *map(Path, options.args))
+    elif options.action == "check" and len(options.args) == 1:
         check(options.directory, Path(options.args[0]))
     else:
-        parser.error("check requires the path to greedy.json")
+        parser.error("use check DIR GREEDY or diff DIR GREEDY OTHER_DIR OTHER_GREEDY")

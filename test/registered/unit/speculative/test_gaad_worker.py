@@ -385,6 +385,36 @@ class TestGaaDWorker(CustomTestCase):
         self.assertIsNone(lens)
         self.assertIsNone(tree)
 
+    def test_host_tree_requires_current_roots(self):
+        batch = self.batch([None, self.grammar()])
+        for req in batch.reqs:
+            req.inflight_steps = 1
+        batch.reqs[0].output_ids.append(42)
+        batch.reqs[1].sampling_params.max_new_tokens = 3
+        tokens = torch.tensor([[2, 3, 4], [8, 9, 10]])
+        plan = plan_model_batch(batch, tokens, topk=1, width=4)
+        children, siblings, ids = plan.host_tree(batch).resolve()
+        self.assertEqual(ids.tolist(), [[42, 2, 3, 4], [122, AB, 0, 0]])
+        self.assertEqual(children.tolist(), [[1, 2, 3, -1], [1, -1, -1, -1]])
+        self.assertTrue((siblings == -1).all())
+        batch.reqs[0].inflight_steps = 2
+        self.assertIsNone(plan.host_tree(batch))
+        batch.reqs[0].inflight_steps = 1
+        batch.reqs[0].output_ids.clear()
+        self.assertIsNone(plan.host_tree(batch))
+
+    def test_ngram_unchanged_prefix_still_disconnects_padding(self):
+        batch = self.batch([self.grammar("z[xy][ab]"), self.grammar("z[xy]abc")])
+        tokens = np.array([[122, 120, 0, 0], [122, 120, AB, 99]], dtype=np.int64)
+        mask = np.array([np.eye(4), np.tri(4)], dtype=np.int64)
+        mask[0, :, 0] = 1
+        expected = tokens.copy()
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        np.testing.assert_array_equal(ids, expected.ravel())
+        child, sibling = ngram_worker._derive_tree_links(tree, 2, 4)
+        self.assertEqual(child.tolist(), [[1, -1, -1, -1], [1, 2, 3, -1]])
+        self.assertTrue((sibling == -1).all())
+
     def test_ngram_extension_and_padding(self):
         batch = self.batch([self.grammar(), None, self.grammar()])
         batch.reqs[0].sampling_params.max_new_tokens = 4

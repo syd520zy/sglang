@@ -3,6 +3,8 @@
 import argparse
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from itertools import zip_longest
 from pathlib import Path
 
@@ -39,6 +41,8 @@ TARGET_SETTINGS = (
     "disable_overlap_schedule",
     "disable_decode_cuda_graph",
     "disable_prefill_cuda_graph",
+    "enable_deterministic_inference",
+    "sampling_backend",
     "attention_backend",
     "page_size",
     "quantization",
@@ -242,6 +246,8 @@ def check_server(info, expect):
 
 
 def check_settings(reference, candidate):
+    if reference.get("concurrency", 1) != candidate.get("concurrency", 1):
+        raise ValueError("Greedy client concurrency differs")
     if reference["requests"] != candidate["requests"]:
         raise ValueError("Workloads differ")
     left, right = reference["server"], candidate["server"]
@@ -268,10 +274,13 @@ def compare(reference, candidate):
     for i, (expected, actual) in enumerate(pairs):
         if expected["prompt"] != actual["prompt"]:
             raise ValueError(f"Case {i}: prompt IDs differ")
+        if not expected["output"] or not actual["output"]:
+            raise ValueError(f"Case {i}: missing output token IDs")
         for pos, (a, b) in enumerate(zip_longest(expected["output"], actual["output"])):
             if a != b:
                 print(
-                    f"Case {i}, first mismatch at token {pos}: reference={a}, actual={b}"
+                    f"Case {i}, first mismatch at token {pos}: reference={a}, actual={b}, "
+                    f"rids={expected['rid']},{actual['rid']}"
                 )
                 mismatches += 1
                 break
@@ -284,13 +293,44 @@ def compare(reference, candidate):
         raise SystemExit(1)
 
 
+def graph_counts(session, base_url):
+    from prometheus_client.parser import text_string_to_metric_families
+
+    response = session.get(f"{base_url}/metrics", timeout=30)
+    response.raise_for_status()
+    counts = {"decode_cuda_graph": 0, "decode_none": 0}
+    for family in text_string_to_metric_families(response.text):
+        for sample in family.samples:
+            mode = sample.labels.get("mode")
+            if sample.name == "sglang:cuda_graph_passes_total" and mode in counts:
+                counts[mode] += int(sample.value)
+    return counts
+
+
+def capture_parallel(workload, *, base_url, model, concurrency):
+    # requests.post opens its own session. Keep a shared Session off worker threads.
+    send = partial(capture, requests, base_url=base_url, model=model)
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = [pool.submit(send, case=case) for case in workload]
+        # The scheduler can reorder completions. Compare by input position.
+        return [future.result() for future in futures]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:30000")
     parser.add_argument("--expect", choices=ALGORITHMS, required=True)
     parser.add_argument("--out", type=Path, required=True, help="New run directory")
     parser.add_argument("--reference", type=Path, help="Previous run's greedy.json")
+    parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument(
+        "--record-graphs",
+        action="store_true",
+        help="Record decode graph counter deltas on an isolated server",
+    )
     args = parser.parse_args()
+    if args.concurrency < 1:
+        parser.error("--concurrency must be positive")
     base_url = args.base_url.rstrip("/")
     reference = (
         json.loads(args.reference.read_text(encoding="utf-8"))
@@ -311,23 +351,37 @@ def main():
         response.raise_for_status()
         info = response.json()
         check_server(info, args.expect)
+        if (
+            info.get("max_running_requests") is not None
+            and args.concurrency > info["max_running_requests"]
+        ):
+            parser.error("--concurrency exceeds the server's max_running_requests")
         server = {key: info.get(key) for key in TARGET_SETTINGS + SPEC_SETTINGS}
         server["speculative_gaad"] = info.get("speculative_gaad")
-        run = {"server": server, "requests": workload, "results": []}
+        run = {
+            "server": server,
+            "requests": workload,
+            "results": [],
+            "concurrency": args.concurrency,
+        }
         if reference is not None:
             check_settings(reference, run)
         args.out.mkdir(parents=True, exist_ok=False)
-        results = run["results"]
-        for i, case in enumerate(workload):
-            print(f"Checking {i + 1}/{len(workload)}", flush=True)
-            results.append(
-                capture(
-                    session,
-                    base_url=base_url,
-                    model=info["served_model_name"],
-                    case=case,
-                )
+        if args.record_graphs:
+            before = graph_counts(session, base_url)
+        kwargs = dict(base_url=base_url, model=info["served_model_name"])
+        if args.concurrency == 1:
+            results = run["results"]
+            for i, case in enumerate(workload):
+                print(f"Checking {i + 1}/{len(workload)}", flush=True)
+                results.append(capture(session, case=case, **kwargs))
+        else:
+            results = run["results"] = capture_parallel(
+                workload, concurrency=args.concurrency, **kwargs
             )
+        if args.record_graphs:
+            after = graph_counts(session, base_url)
+            run["decode_passes"] = {key: after[key] - before[key] for key in before}
 
     (args.out / "greedy.json").write_text(json.dumps(run), encoding="utf-8")
     verified = sum(row["spec_verify_ct"] > 0 for row in results)
