@@ -23,7 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_spec, mamba_track_grid
+from sglang.srt.runtime_context import mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -467,27 +467,19 @@ def build_eagle_verify_input(
     staged = None
     host_tree = None
     if use_gaad and batch.has_grammar:
-        from sglang.srt.speculative.gaad_adapter import (
-            merge_mtp_drafts,
-            plan_model_batch,
-        )
+        from sglang.srt.speculative.gaad_adapter import plan_model_batch
 
-        barrier = target_worker.sampling_barrier
-        if (
-            draft_tokens.is_cuda
-            and barrier is not None
-            and get_spec().speculative_algorithm == "EAGLE"
-        ):
-            # Advance the FSM while the device produces the model draft.
-            # VerifyStep's second barrier read is idempotent.
-            pending = barrier(include_grammar=True)
-            staged = merge_mtp_drafts(batch, draft_tokens, pending)
-        else:
-            plan = plan_model_batch(
-                batch, draft_tokens, topk=topk, width=num_draft_tokens
-            )
-            if plan is not None:
-                staged = plan.stage(device=draft_tokens.device)
+        pending = None
+        if draft_tokens.is_cuda and target_worker.sampling_barrier is not None:
+            # Resolve the previous grammar step before validating the model
+            # prefix. Pending output IDs already consume the generation budget.
+            pending = target_worker.sampling_barrier(include_grammar=True)
+        plan = plan_model_batch(
+            batch, draft_tokens, topk=topk, width=num_draft_tokens, pending=pending
+        )
+        if plan is not None:
+            staged = plan.stage(device=draft_tokens.device)
+            if pending is None:
                 host_tree = plan.host_tree(batch)
         if staged is not None:
             draft_tokens = staged.tokens

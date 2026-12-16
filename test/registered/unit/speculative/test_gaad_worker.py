@@ -24,7 +24,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
-from sglang.srt.speculative.gaad_adapter import merge_mtp_drafts, plan_model_batch
+from sglang.srt.speculative.gaad_adapter import plan_model_batch
 from sglang.srt.speculative.gaad_worker import GaaDWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -401,22 +401,22 @@ class TestGaaDWorker(CustomTestCase):
                 batch.has_grammar = False
                 self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
 
-    def test_device_prefix_preserves_only_compatible_model_suffixes(self):
+    def test_model_prefix_respects_pending_tokens_and_token_boundaries(self):
         batch = self.batch([self.grammar("zabc[xy]") for _ in range(3)] + [None])
         batch.reqs = [
             MagicMock(output_ids=r.output_ids, sampling_params=r.sampling_params)
             for r in batch.reqs
         ]
         batch.reqs[2].sampling_params.max_new_tokens = 5
-        ids = torch.tensor([[AB, 99, 120], [8, 9, 120], [1, 2, 3], [4, 5, 6]])
-        with patch("sglang.srt.speculative.gaad_adapter.async_d2h") as read:
-            staged = merge_mtp_drafts(batch, ids, {batch.reqs[2]: [10, 11]})
-            read.assert_not_called()
-        self.assertEqual(
-            staged.tokens.tolist(),
-            [[AB, 99, 120], [AB, 99, 120], [AB, 2, 3], [4, 5, 6]],
+        ids = torch.tensor([[97, 98, 99], [8, 9, 120], [1, 2, 3], [4, 5, 6]])
+        plan = plan_model_batch(
+            batch, ids, topk=1, width=4, pending={batch.reqs[2]: [10, 11]}
         )
-        self.assertEqual(staged.valid_lens.tolist(), [3, 2, 1, 3])
+        self.assertEqual(plan.rows[0].from_grammar, (False,) * 3)
+        self.assertEqual(
+            [row.token_ids for row in plan.rows],
+            [(97, 98, 99), (AB, 99), (AB,), (4, 5, 6)],
+        )
         self.assertEqual(ids[1].tolist(), [8, 9, 120])
         self.assertEqual(batch.sampling_info.grammars[0].accepted_tokens, [122])
 

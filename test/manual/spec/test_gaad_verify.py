@@ -178,7 +178,8 @@ class TestGrammarVerify(CustomTestCase):
         )
         expected = [LETTERS[:width], LETTERS[:3], LETTERS[:1], [WRONG]]
         self.check_results(counts, slots, predict, expected)
-        self.assertEqual(plan.count_grammar_accept((counts + 1).tolist()), width + 1)
+        # Each of the first two rows keeps its first model token.
+        self.assertEqual(plan.count_grammar_accept((counts + 1).tolist()), width - 1)
         if device.type == "cuda":
             lens, slots = chain_accept(
                 predict=predict,
