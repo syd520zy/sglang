@@ -2581,7 +2581,7 @@ class Scheduler(
             )
         )
 
-    def _sampling_barrier(self) -> Dict[Req, List[int]]:
+    def _sampling_barrier(self, *, include_grammar=False) -> Dict[Req, List[int]]:
         """Advance the grammar FSM over the queued results and return each custom
         logit processor request's pending output ids. Idempotent.
 
@@ -2596,18 +2596,24 @@ class Scheduler(
             # A prefill-only batch wrote placeholder tokens, not output ids.
             if prev_batch.is_prefill_only or not (mode.is_decode() or mode.is_extend()):
                 continue
-            processor_rows = [
+            # Overlapped grammar drafting also needs the pending tokens for
+            # the generation budget, before retirement extends output_ids.
+            pending_rows = [
                 i
                 for i, req in enumerate(prev_batch.reqs)
-                if req.custom_logit_processor is not None and self.still_in_batch(req)
+                if (
+                    req.custom_logit_processor is not None
+                    or (include_grammar and req.grammar is not None)
+                )
+                and self.still_in_batch(req)
             ]
             # Nothing this sample reads: do not wait on the batch's copy.
-            if not processor_rows and not prev_batch.has_grammar:
+            if not pending_rows and not prev_batch.has_grammar:
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(
                 prev_result, prev_batch
             )
-            for i in processor_rows:
+            for i in pending_rows:
                 pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(
                     output_ids[i]
                 )

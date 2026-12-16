@@ -1,7 +1,8 @@
-"""Standalone GaaD uses the host verify tree without a corpus or draft model."""
+"""Argument resolution for standalone GaaD and model-assisted grammar drafts."""
 
 import argparse
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -103,6 +104,64 @@ class TestGaaDArgs(CustomTestCase):
                 self.assertRaisesRegex(ValueError, error),
             ):
                 self.resolve(**overrides)
+
+
+class TestModelGrammarDraftArgs(CustomTestCase):
+    def test_opt_in_flag(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for enabled in (False, True):
+            argv = ["--model-path=dummy", "--speculative-algorithm=NEXTN"]
+            if enabled:
+                argv.append("--speculative-gaad")
+            args = ServerArgs.from_cli_args(parser.parse_args(argv))
+            self.assertIs(args.speculative_gaad, enabled)
+
+    def resolve(self, **overrides):
+        settings = dict(
+            model_path="dummy",
+            device="cuda",
+            speculative_algorithm="NEXTN",
+            speculative_gaad=True,
+            speculative_eagle_topk=1,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+        )
+        args = ServerArgs(**(settings | overrides))
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+        )
+        handle_speculative_decoding(args)
+        return args
+
+    def test_preserve_model_worker_and_width(self):
+        args = self.resolve()
+        self.assertEqual(resolution_result(args, "speculative_algorithm"), "EAGLE")
+        self.assertEqual(resolution_result(args, "speculative_num_draft_tokens"), 4)
+        self.assertTrue(resolution_result(args, "speculative_gaad"))
+
+    def test_incompatible_model_drafts(self):
+        for settings in (
+            {"speculative_algorithm": None},
+            {"speculative_algorithm": "GAAD"},
+            {"device": "cpu"},
+            {"device": "npu", "tp_size": 4},
+            {"device": "npu", "tp_size": 2, "nnodes": 2},
+            {"tp_size": 2},
+            {"pp_size": 2},
+            {"dp_size": 2},
+            {"grammar_backend": "outlines"},
+            {"speculative_adaptive": True},
+            {"speculative_use_rejection_sampling": True},
+            {"speculative_use_block_verification": True},
+            {"speculative_eagle_topk": 2},
+            {"device": "npu"},
+        ):
+            with (
+                self.subTest(settings=settings),
+                self.assertRaisesRegex(ValueError, "--speculative-gaad"),
+            ):
+                self.resolve(**settings)
 
 
 if __name__ == "__main__":

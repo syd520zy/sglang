@@ -24,7 +24,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
-from sglang.srt.speculative.gaad_adapter import plan_model_batch
+from sglang.srt.speculative.gaad_adapter import merge_mtp_drafts, plan_model_batch
 from sglang.srt.speculative.gaad_worker import GaaDWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -377,6 +377,48 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs[0].sampling_params.max_new_tokens = 4
         batch.sampling_info.facts = SamplingFacts(grammar=True)
         self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
+
+    def test_only_cuda_mtp_defers_grammar_to_the_model_draft_barrier(self):
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+        for algorithm in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3):
+            batch = NS(has_grammar=True, spec_algorithm=algorithm)
+            config = NS(speculative_gaad=False, speculative_algorithm=algorithm.name)
+            with (
+                patch(
+                    "sglang.srt.managers.schedule_batch.get_spec", return_value=config
+                ),
+                patch("sglang.srt.managers.schedule_batch.get_platform") as platform,
+            ):
+                self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
+                config.speculative_gaad = True
+                platform.return_value.is_cuda = False
+                self.assertTrue(ScheduleBatch.grammar_needs_sync(batch))
+                platform.return_value.is_cuda = True
+                self.assertEqual(
+                    ScheduleBatch.grammar_needs_sync(batch), algorithm.is_eagle3()
+                )
+                batch.has_grammar = False
+                self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
+
+    def test_device_prefix_preserves_only_compatible_model_suffixes(self):
+        batch = self.batch([self.grammar("zabc[xy]") for _ in range(3)] + [None])
+        batch.reqs = [
+            MagicMock(output_ids=r.output_ids, sampling_params=r.sampling_params)
+            for r in batch.reqs
+        ]
+        batch.reqs[2].sampling_params.max_new_tokens = 5
+        ids = torch.tensor([[AB, 99, 120], [8, 9, 120], [1, 2, 3], [4, 5, 6]])
+        with patch("sglang.srt.speculative.gaad_adapter.async_d2h") as read:
+            staged = merge_mtp_drafts(batch, ids, {batch.reqs[2]: [10, 11]})
+            read.assert_not_called()
+        self.assertEqual(
+            staged.tokens.tolist(),
+            [[AB, 99, 120], [AB, 99, 120], [AB, 2, 3], [4, 5, 6]],
+        )
+        self.assertEqual(staged.valid_lens.tolist(), [3, 2, 1, 3])
+        self.assertEqual(ids[1].tolist(), [8, 9, 120])
+        self.assertEqual(batch.sampling_info.grammars[0].accepted_tokens, [122])
 
     def test_cuda_backend_selection(self):
         # Plan on the host without allocating any CUDA tensors.

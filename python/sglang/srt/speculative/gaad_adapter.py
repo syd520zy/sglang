@@ -257,3 +257,47 @@ def plan_model_batch(
             sum(sum(row.from_grammar) for row in plan.rows),
         )
     return plan
+
+
+def merge_mtp_drafts(
+    batch: ScheduleBatch, draft_tokens: torch.Tensor, pending
+) -> DeviceDraft | None:
+    """Overlay forced prefixes without waiting for the model draft on the CPU.
+
+    At the first choice, leave the model suffix to masked target verification.
+    A changed prefix invalidates the rest of that row's model predictions.
+    """
+    info = batch.sampling_info
+    if not info.facts.all_greedy or not info.grammars:
+        return None
+    steps = draft_tokens.shape[1]
+    rows = []
+    changed = False
+    for req, grammar in zip(batch.reqs, info.grammars, strict=True):
+        matcher = active_matcher(grammar)
+        limit = steps
+        prefix = ()
+        if matcher is not None:
+            remaining = (
+                req.sampling_params.max_new_tokens
+                - len(req.output_ids)
+                - len(pending.get(req, ()))
+            )
+            limit = max(0, min(steps, remaining - 1))
+            prefix = plan_grammar_draft(
+                matcher=matcher,
+                vocab_size=info.vocab_size,
+                max_draft_tokens=limit,
+                remaining_tokens=remaining,
+            ).token_ids
+        n = len(prefix)
+        changed |= n > 0 or limit < steps
+        rows.append(prefix + (-1,) * (steps - n) + (n, limit))
+    if not changed:
+        return None
+    data = async_h2d(rows, dtype=draft_tokens.dtype, device=draft_tokens.device)
+    forced = data[:, :steps]
+    tokens = torch.where(forced >= 0, forced, draft_tokens)
+    differs = (tokens != draft_tokens).any(dim=1)
+    lengths = torch.where(differs, data[:, steps], data[:, steps + 1])
+    return DeviceDraft(tokens=tokens, valid_lens=lengths)

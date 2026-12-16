@@ -122,6 +122,10 @@ class Spec(msgspec.Struct):
     speculative_use_rejection_sampling: A[
         bool, "Use rejection sampling for speculative decoding (requires topk=1)."
     ] = False
+    speculative_gaad: A[
+        bool,
+        Arg(help="Merge XGrammar jumps into greedy NEXTN/EAGLE drafts on CUDA TP1."),
+    ] = False
     speculative_use_block_verification: A[
         bool,
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
