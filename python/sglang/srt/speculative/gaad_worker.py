@@ -186,13 +186,13 @@ class GaaDWorker(NGRAMWorker):
 
             draft = plan_grammar_draft(
                 matcher=matcher,
-                vocab_size=info.vocab_size,
+                target_vocab_size=info.vocab_size,
                 max_draft_tokens=width - 1,
                 remaining_tokens=req.sampling_params.max_new_tokens
                 - len(req.output_ids),
             )
-            lengths[i] += len(draft.token_ids)
-            tokens[i, 1 : lengths[i]] = draft.token_ids
+            lengths[i] += len(draft.tokens)
+            tokens[i, 1 : lengths[i]] = draft.tokens
 
         if variable:
             width = int(lengths.max())

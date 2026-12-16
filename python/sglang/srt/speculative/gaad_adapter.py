@@ -28,7 +28,7 @@ class DraftBatch(msgspec.Struct, frozen=True):
 
     rows: tuple[GrammarDraft, ...]
     width: int
-    vocab_size: int
+    target_vocab_size: int
 
     def host_tree(self, batch: ScheduleBatch) -> HostVerifyTree | None:
         """Reuse the committed roots and CPU plan for grammar traversal."""
@@ -41,9 +41,9 @@ class DraftBatch(msgspec.Struct, frozen=True):
         tokens = np.zeros((len(self.rows), self.width), dtype=np.int64)
         lengths = np.empty(len(self.rows), dtype=np.int64)
         for i, (req, row) in enumerate(zip(batch.reqs, self.rows, strict=True)):
-            n = len(row.token_ids)
+            n = len(row.tokens)
             tokens[i, 0] = req.output_ids[-1]
-            tokens[i, 1 : n + 1] = row.token_ids
+            tokens[i, 1 : n + 1] = row.tokens
             lengths[i] = n
         links = np.arange(1, self.width + 1, dtype=np.int64)
         children = np.where(links <= lengths[:, None], links, -1)
@@ -54,7 +54,7 @@ class DraftBatch(msgspec.Struct, frozen=True):
         )
 
     def stage(self, *, device: torch.device, pad_token: int = 0) -> DeviceDraft:
-        if not 0 <= pad_token < self.vocab_size:
+        if not 0 <= pad_token < self.target_vocab_size:
             raise ValueError("Padding must be a legal embedding index")
         if device.type in ("cpu", "cuda"):
             # One contiguous copy. Keep IDs and lengths in separate, aligned
@@ -69,17 +69,17 @@ class DraftBatch(msgspec.Struct, frozen=True):
             lengths = array[size:].view(np.int32)
             lengths.fill(0)
             for i, row in enumerate(self.rows):
-                n = len(row.token_ids)
-                ids[i, :n] = row.token_ids
+                n = len(row.tokens)
+                ids[i, :n] = row.tokens
                 lengths[i] = n
             packed = host.to(device, non_blocking=pin)
             return DeviceDraft(
                 tokens=packed[:size].view(bs, steps),
                 valid_lens=packed[size:].view(torch.int32)[:bs],
             )
-        lengths = [len(row.token_ids) for row in self.rows]
+        lengths = [len(row.tokens) for row in self.rows]
         padded = [
-            row.token_ids + (pad_token,) * (self.width - 1 - length)
+            row.tokens + (pad_token,) * (self.width - 1 - length)
             for row, length in zip(self.rows, lengths, strict=True)
         ]
         return DeviceDraft(
@@ -90,9 +90,9 @@ class DraftBatch(msgspec.Struct, frozen=True):
     def count_grammar_accept(self, accept_lens: Sequence[int]) -> int:
         total = 0
         for row, length in zip(self.rows, accept_lens, strict=True):
-            if not 1 <= length <= len(row.token_ids) + 1:
+            if not 1 <= length <= len(row.tokens) + 1:
                 raise ValueError("Acceptance must include one bonus and no padding")
-            total += sum(row.from_grammar[: length - 1])
+            total += max(0, length - 1 - row.num_model_tokens)
         return total
 
 
@@ -101,7 +101,7 @@ def plan_draft_rows(
     model_drafts: Sequence[Sequence[int]],
     matchers: Sequence[GrammarMatcher | None],
     remaining_tokens: Sequence[int],
-    vocab_size: int,
+    target_vocab_size: int,
     width: int,
 ) -> DraftBatch:
     """Plan active rows after the scheduler commits the previous grammar batch.
@@ -110,7 +110,7 @@ def plan_draft_rows(
     matcher verifies only the root. The caller removes finished requests
     and computes remaining output budgets from the committed prefixes.
     """
-    if width < 2 or vocab_size < 1 or not model_drafts:
+    if width < 2 or target_vocab_size < 1 or not model_drafts:
         raise ValueError("Expected a nonempty batch, a vocabulary and draft capacity")
     rows = []
     for draft, matcher, remaining in zip(
@@ -123,25 +123,25 @@ def plan_draft_rows(
             raise ValueError("No budget for the target token")
         if matcher is None:
             if len(draft) >= width or any(
-                not 0 <= token < vocab_size for token in draft
+                not 0 <= token < target_vocab_size for token in draft
             ):
                 raise ValueError(
                     "Cannot preserve this model chain in the verify window"
                 )
             prefix = tuple(draft[: remaining - 1])
-            row = GrammarDraft(prefix, (False,) * len(prefix))
+            row = GrammarDraft(prefix, len(prefix))
         else:
             if matcher.is_terminated():
                 raise ValueError("Remove terminated requests before planning")
             row = plan_grammar_draft(
                 matcher=matcher,
-                vocab_size=vocab_size,
+                target_vocab_size=target_vocab_size,
                 max_draft_tokens=width - 1,
                 remaining_tokens=remaining,
                 draft_tokens=draft,
             )
         rows.append(row)
-    return DraftBatch(tuple(rows), width, vocab_size)
+    return DraftBatch(tuple(rows), width, target_vocab_size)
 
 
 def _copy_model_drafts(draft_tokens: torch.Tensor):
@@ -168,7 +168,7 @@ def plan_linear_drafts(
     draft_tokens: torch.Tensor,
     matchers: Sequence[GrammarMatcher | None],
     remaining_tokens: Sequence[int],
-    vocab_size: int,
+    target_vocab_size: int,
     width: int,
     topk: int,
     all_greedy: bool,
@@ -180,7 +180,7 @@ def plan_linear_drafts(
         model_drafts=read_model_drafts(draft_tokens),
         matchers=matchers,
         remaining_tokens=remaining_tokens,
-        vocab_size=vocab_size,
+        target_vocab_size=target_vocab_size,
         width=width,
     )
 
@@ -236,7 +236,7 @@ def plan_model_batch(
         draft_tokens=draft_tokens,
         matchers=[active_matcher(g) for g in info.grammars],
         remaining_tokens=remaining,
-        vocab_size=info.vocab_size,
+        target_vocab_size=info.vocab_size,
         width=width,
         topk=topk,
         all_greedy=info.facts.all_greedy,
@@ -246,7 +246,7 @@ def plan_model_batch(
             "GaaD model draft batch: rows=%d width=%d valid=%d grammar=%d",
             len(plan.rows),
             width,
-            sum(len(row.token_ids) for row in plan.rows),
-            sum(sum(row.from_grammar) for row in plan.rows),
+            sum(len(row.tokens) for row in plan.rows),
+            sum(len(row.tokens) - row.num_model_tokens for row in plan.rows),
         )
     return plan
