@@ -145,7 +145,7 @@ class TestModelGrammarDraftArgs(CustomTestCase):
             self.resolve()
 
     def test_static_block_width_includes_root(self):
-        for device, tp in (("cuda", 1),):
+        for device, tp in (("cuda", 1), ("npu", 1), ("npu", 2)):
             with (
                 self.subTest(device=device, tp=tp),
                 patch(
@@ -183,7 +183,6 @@ class TestModelGrammarDraftArgs(CustomTestCase):
             {"speculative_adaptive": True},
             {"speculative_use_rejection_sampling": True},
             {"speculative_use_block_verification": True},
-            {"device": "npu"},
         ):
             with (
                 self.subTest(settings=settings),

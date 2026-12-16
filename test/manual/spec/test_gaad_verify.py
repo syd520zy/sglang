@@ -16,6 +16,7 @@ from sglang.srt.sampling.grammar_mask import build_verify_grammar_mask
 from sglang.srt.speculative.gaad_adapter import (
     merge_block_drafts,
 )
+from sglang.srt.speculative.gaad_tp import check_tp_block_verify
 from sglang.srt.utils.device import is_npu
 from sglang.test.test_utils import CustomTestCase
 
@@ -117,6 +118,20 @@ class TestGrammarVerify(CustomTestCase):
             )
             self.assertEqual(correct[:2].tolist(), [0, 2])
             self.assertEqual(bonus[:2].tolist(), [LETTERS[0], LETTERS[2]])
+            if self.world_size == 2:
+                group = SimpleNamespace(world_size=2, all_gather=self.gather)
+                check_tp_block_verify(merged, cutoff, correct, bonus, group)
+                changed = bonus.clone()
+                if dist.get_rank() == 1:
+                    changed[1] += 1
+                with self.assertRaisesRegex(RuntimeError, "batch row 1"):
+                    check_tp_block_verify(merged, cutoff, correct, changed, group)
+
+    @staticmethod
+    def gather(local, dim):
+        peers = [torch.empty_like(local) for _ in range(2)]
+        dist.all_gather(peers, local)
+        return torch.cat(peers, dim=dim)
 
     def test_masked_greedy_tie(self):
         """A precision tie must pick the lower legal ID even across vocab tiles."""
