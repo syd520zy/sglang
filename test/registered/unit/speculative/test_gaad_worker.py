@@ -450,6 +450,14 @@ class TestGaaDWorker(CustomTestCase):
         self.assertEqual(child[2].tolist(), [-1] * 4)
         self.assertTrue((sibling[[0, 2]] == -1).all())
 
+    def test_ngram_replaces_invalid_suffix_even_in_a_full_chain(self):
+        batch = self.batch([self.grammar()])
+        ids = np.array([122, 97, 33, 120], dtype=np.int64)
+        mask = np.tri(4, dtype=bool)
+        ids, _ = merge_ngram_drafts(batch, ids, mask.ravel())
+        self.assertEqual(ids.tolist(), [122, 97, 98, 99])
+        self.assertEqual(batch.sampling_info.grammars[0].accepted_tokens, [122])
+
     def test_ngram_preserves_alternate_tokenization(self):
         # XGrammar can jump to the single token AB. A corpus spelling it
         # with two tokens must keep the rest of that matching chain.

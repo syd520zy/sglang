@@ -103,7 +103,6 @@ def plan_draft_rows(
     remaining_tokens: Sequence[int],
     vocab_size: int,
     width: int,
-    first_jumps: Sequence[Sequence[int] | None] | None = None,
 ) -> DraftBatch:
     """Plan active rows after the scheduler commits the previous grammar batch.
 
@@ -114,11 +113,10 @@ def plan_draft_rows(
     if width < 2 or vocab_size < 1 or not model_drafts:
         raise ValueError("Expected a nonempty batch, a vocabulary and draft capacity")
     rows = []
-    for draft, matcher, remaining, jump in zip(
+    for draft, matcher, remaining in zip(
         model_drafts,
         matchers,
         remaining_tokens,
-        first_jumps if first_jumps is not None else [None] * len(model_drafts),
         strict=True,
     ):
         if remaining < 1:
@@ -141,7 +139,6 @@ def plan_draft_rows(
                 max_draft_tokens=width - 1,
                 remaining_tokens=remaining,
                 draft_tokens=draft,
-                first_jump=jump,
             )
         rows.append(row)
     return DraftBatch(tuple(rows), width, vocab_size)
@@ -179,20 +176,8 @@ def plan_linear_drafts(
     """Return None to keep the original worker path without a host transfer."""
     if topk != 1 or not all_greedy or all(m is None for m in matchers):
         return None
-    host, done = _copy_model_drafts(draft_tokens)
-    # The first jump reads only the committed FSM. Overlap it with the draft
-    # forward and D2H, but never read the host buffer before its event.
-    first_jumps = [
-        matcher.find_jump_forward_tokens()
-        if matcher is not None and remaining > 1 and not matcher.is_terminated()
-        else None
-        for matcher, remaining in zip(matchers, remaining_tokens, strict=True)
-    ]
-    if done is not None:
-        done.synchronize()
     return plan_draft_rows(
-        model_drafts=host.tolist(),
-        first_jumps=first_jumps,
+        model_drafts=read_model_drafts(draft_tokens),
         matchers=matchers,
         remaining_tokens=remaining_tokens,
         vocab_size=vocab_size,
@@ -281,10 +266,6 @@ def merge_ngram_drafts(
     for i, req in enumerate(batch.reqs):
         remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
         last = int(last_nodes[i])
-        # A full corpus tree has no room for an extension. The ordinary
-        # masked target verification still rejects any illegal prediction.
-        if last == width - 1 and remaining >= width:
-            continue
         matcher = active_matcher(info.grammars[i])
         if matcher is None or remaining < 1:
             continue
@@ -297,24 +278,17 @@ def merge_ngram_drafts(
             trees[i, cut, cut] = 1
             continue
         depth = last
-        # A grammar jump can encode the same text with different token
-        # boundaries. Keep the corpus prefix and only extend at its end.
-        limit = min(width - 1, remaining - 1)
-        n = min(depth, limit)
-        prefix = n
-        if n < limit:
-            cursor = matcher.fork() if n else matcher
-            for j, token in enumerate(rows[i, 1 : n + 1].tolist()):
-                if cursor.is_terminated() or not cursor.accept_token(token):
-                    prefix = n = j
-                    break
-            if not cursor.is_terminated():
-                jump = cursor.find_jump_forward_tokens() or ()
-                for token in jump[: limit - n]:
-                    if not 0 <= token < info.vocab_size:
-                        break
-                    n += 1
-                    rows[i, n] = token
+        # Only a linear chain can be replayed on a single fork. Validate
+        # full chains too, since the first invalid token can free a suffix.
+        plan = plan_grammar_draft(
+            matcher=matcher,
+            vocab_size=info.vocab_size,
+            max_draft_tokens=width - 1,
+            remaining_tokens=remaining,
+            draft_tokens=rows[i, 1 : depth + 1].tolist(),
+        )
+        n = len(plan.token_ids)
+        rows[i, 1 : n + 1] = plan.token_ids
         if n < depth:
             rows[i, n + 1 :] = 0
         # Short rows must lose the corpus's root-to-padding edges even if
@@ -331,6 +305,6 @@ def merge_ngram_drafts(
                 width,
                 depth,
                 n,
-                n - prefix,
+                sum(plan.from_grammar),
             )
     return tokens, mask
