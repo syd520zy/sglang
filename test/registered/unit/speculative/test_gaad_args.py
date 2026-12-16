@@ -140,6 +140,18 @@ class TestModelGrammarDraftArgs(CustomTestCase):
         self.assertEqual(resolution_result(args, "speculative_num_draft_tokens"), 4)
         self.assertTrue(resolution_result(args, "speculative_gaad"))
 
+    def test_ascend_linear_model_drafts(self):
+        for tp in (1, 2):
+            for algo, resolved in (("EAGLE3", "EAGLE3"),):
+                with self.subTest(tp=tp, algo=algo):
+                    args = self.resolve(
+                        device="npu", tp_size=tp, speculative_algorithm=algo
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "speculative_algorithm"), resolved
+                    )
+                    self.assertTrue(resolution_result(args, "speculative_gaad"))
+
     def test_incompatible_model_drafts(self):
         for settings in (
             {"speculative_algorithm": None},
@@ -155,7 +167,6 @@ class TestModelGrammarDraftArgs(CustomTestCase):
             {"speculative_use_rejection_sampling": True},
             {"speculative_use_block_verification": True},
             {"speculative_eagle_topk": 2},
-            {"device": "npu"},
         ):
             with (
                 self.subTest(settings=settings),

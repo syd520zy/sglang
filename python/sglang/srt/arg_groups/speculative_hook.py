@@ -233,12 +233,13 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     if cfg.speculative_gaad:
         if cfg.speculative_algorithm != "EAGLE3":
             raise ValueError("--speculative-gaad requires EAGLE3.")
-        if cfg.device != "cuda" or get_platform().is_hip:
-            raise ValueError("--speculative-gaad requires CUDA.")
+        ascend = cfg.device == "npu"
+        if not ascend and (cfg.device != "cuda" or get_platform().is_hip):
+            raise ValueError("--speculative-gaad requires CUDA or NPU.")
         if cfg.grammar_backend not in (None, "xgrammar"):
             raise ValueError("--speculative-gaad requires XGrammar.")
         if (
-            cfg.tp_size != 1
+            cfg.tp_size not in ((1, 2) if ascend else (1,))
             or cfg.nnodes != 1
             or cfg.pp_size != 1
             or cfg.dp_size != 1
@@ -246,7 +247,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             or cfg.disaggregation_mode != "null"
         ):
             raise ValueError(
-                "--speculative-gaad requires single-node CUDA TP1 "
+                "--speculative-gaad requires single-node CUDA TP1 or NPU TP1/TP2 "
                 "with PP=DP=1, no DP attention or disaggregation."
             )
         if (

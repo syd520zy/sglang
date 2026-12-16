@@ -23,7 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import get_parallel, get_spec, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -851,6 +851,18 @@ def run_eagle_verify(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
     )
+    if (
+        _is_npu
+        and get_spec().speculative_gaad
+        and batch.has_grammar
+        and not batch.forward_mode.is_idle()
+        and batch.sampling_info.facts.all_greedy
+    ):
+        group = get_parallel().tp_group
+        if group.world_size > 1:
+            from sglang.srt.speculative.gaad_tp import check_tp_verify
+
+            check_tp_verify(verify_input, accept, group)
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,

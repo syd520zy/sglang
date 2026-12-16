@@ -25,6 +25,7 @@ from sglang.srt.constrained.xgrammar_backend import XGrammarGrammar
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.grammar_mask import build_verify_grammar_mask
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import (
     _verify_outputs,
@@ -34,6 +35,7 @@ from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
 from sglang.srt.speculative.gaad_adapter import (
     plan_model_batch,
 )
+from sglang.srt.speculative.gaad_tp import check_tp_verify
 from sglang.srt.utils.device import async_h2d, is_npu
 from sglang.test.test_utils import CustomTestCase
 
@@ -83,6 +85,12 @@ class TestGrammarVerify(CustomTestCase):
         for width in (4, 9):
             with self.subTest(width=width):
                 self.check_width(width)
+
+    @staticmethod
+    def gather(local, dim):
+        peers = [torch.empty_like(local) for _ in range(2)]
+        dist.all_gather(peers, local)
+        return torch.cat(peers, dim=dim)
 
     def test_planner_to_greedy_verify(self):
         """Matching padding must neither advance the grammar nor count as a draft."""
@@ -179,6 +187,32 @@ class TestGrammarVerify(CustomTestCase):
         expected = [LETTERS[:width], LETTERS[:3], LETTERS[:1], [WRONG]]
         self.check_results(counts, slots, predict, expected)
         self.assertEqual(plan.count_grammar_accept((counts + 1).tolist()), width + 1)
+        if self.world_size == 2:
+            # torchrun initializes a process group, not a full serving runtime.
+            group = SimpleNamespace(all_gather=self.gather)
+            accept = TreeAccept(
+                tokens=predict, accept_index=slots, accept_lens=counts + 1
+            )
+            check_tp_verify(verify, accept, group)
+            # Both ranks must detect a local decision mismatch without
+            # overwriting the other rank's prediction.
+            changed = predict.clone()
+            if dist.get_rank() == 1:
+                changed[0] += 1
+            bad = TreeAccept(tokens=changed, accept_index=slots, accept_lens=counts + 1)
+            with self.assertRaisesRegex(RuntimeError, "TP2"):
+                check_tp_verify(verify, bad, group)
+            # A broken kernel may produce the same out-of-range index on
+            # both ranks. Check the layout without ever indexing that slot.
+            invalid = slots.clone()
+            invalid[1, 0] = predict.numel()
+            bad = TreeAccept(
+                tokens=predict, accept_index=invalid, accept_lens=counts + 1
+            )
+            with self.assertRaisesRegex(RuntimeError, "batch row 1"):
+                check_tp_verify(verify, bad, group)
+        for grammar in grammars:
+            self.assertEqual(grammar.accepted_tokens, [ROOT])
         if device.type == "cuda":
             lens, slots = chain_accept(
                 predict=predict,
