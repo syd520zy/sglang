@@ -103,7 +103,6 @@ def plan_draft_rows(
     remaining_tokens: Sequence[int],
     vocab_size: int,
     width: int,
-    first_jumps: Sequence[Sequence[int] | None] | None = None,
 ) -> DraftBatch:
     """Plan active rows after the scheduler commits the previous grammar batch.
 
@@ -114,11 +113,10 @@ def plan_draft_rows(
     if width < 2 or vocab_size < 1 or not model_drafts:
         raise ValueError("Expected a nonempty batch, a vocabulary and draft capacity")
     rows = []
-    for draft, matcher, remaining, jump in zip(
+    for draft, matcher, remaining in zip(
         model_drafts,
         matchers,
         remaining_tokens,
-        first_jumps if first_jumps is not None else [None] * len(model_drafts),
         strict=True,
     ):
         if remaining < 1:
@@ -141,7 +139,6 @@ def plan_draft_rows(
                 max_draft_tokens=width - 1,
                 remaining_tokens=remaining,
                 draft_tokens=draft,
-                first_jump=jump,
             )
         rows.append(row)
     return DraftBatch(tuple(rows), width, vocab_size)
@@ -179,20 +176,8 @@ def plan_linear_drafts(
     """Return None to keep the original worker path without a host transfer."""
     if topk != 1 or not all_greedy or all(m is None for m in matchers):
         return None
-    host, done = _copy_model_drafts(draft_tokens)
-    # The first jump reads only the committed FSM. Overlap it with the draft
-    # forward and D2H, but never read the host buffer before its event.
-    first_jumps = [
-        matcher.find_jump_forward_tokens()
-        if matcher is not None and remaining > 1 and not matcher.is_terminated()
-        else None
-        for matcher, remaining in zip(matchers, remaining_tokens, strict=True)
-    ]
-    if done is not None:
-        done.synchronize()
     return plan_draft_rows(
-        model_drafts=host.tolist(),
-        first_jumps=first_jumps,
+        model_drafts=read_model_drafts(draft_tokens),
         matchers=matchers,
         remaining_tokens=remaining_tokens,
         vocab_size=vocab_size,

@@ -55,15 +55,16 @@ class TestLinearDrafts(CustomTestCase):
             [b"xcd", b"xcdz", b"", b"ab", b""],
         )
         self.assertTrue(matcher.accept_token(ord("y")))
-        self.assertEqual(plan.rows[0].from_grammar, (False, True, True))
-        self.assertEqual(plan.rows[1].from_grammar, (False, True, True, False))
+        self.assertEqual(plan.rows[0].from_grammar, (False, False, True))
+        self.assertEqual(plan.rows[1].from_grammar, (False,) * 4)
         self.assertFalse(any(plan.rows[3].from_grammar))
         staged = plan.stage(device=CPU, pad_token=255)
         self.assertEqual(staged.tokens.dtype, torch.int64)
         self.assertEqual(staged.valid_lens.dtype, torch.int32)
         self.assertEqual(staged.valid_lens.tolist(), [3, 4, 0, 2, 0])
         self.assertEqual(read_model_drafts(staged.tokens)[0], list(b"xcd") + [255] * 5)
-        self.assertEqual(plan.count_grammar_accept([3, 5, 1, 3, 1]), 3)
+        self.assertEqual(plan.count_grammar_accept([3, 5, 1, 3, 1]), 0)
+        self.assertEqual(plan.count_grammar_accept([4, 5, 1, 3, 1]), 1)
         for lengths in ([3], [0, 1, 1, 1, 1], [4, 5, 2, 3, 1]):
             with self.subTest(lengths=lengths), self.assertRaises(ValueError):
                 plan.count_grammar_accept(lengths)
