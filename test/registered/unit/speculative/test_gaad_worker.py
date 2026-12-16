@@ -329,8 +329,9 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs[1].sampling_params.max_new_tokens = 4
         tokens = torch.tensor([[1, 2, 3], [AB, ord("!"), ord("x")]])
         plan = plan_model_batch(batch, tokens, topk=1, width=4)
-        self.assertEqual(plan.rows[0].token_ids, (1, 2, 3))
-        self.assertEqual(plan.rows[1].token_ids, (AB, ord("c")))
+        self.assertEqual(plan.rows[0].tokens, (1, 2, 3))
+        self.assertEqual(plan.rows[1].tokens, (AB, ord("c")))
+        self.assertEqual(plan.rows[1].num_model_tokens, 1)
         self.assertEqual(grammar.accepted_tokens, [ord("z")])
         staged = plan.stage(device=torch.device("cpu"))
         children = torch.tensor([[1, 2, 3, -1], [1, 2, 3, -1]])
@@ -342,8 +343,8 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs.reverse()
         batch.sampling_info.grammars.reverse()
         plan = plan_model_batch(batch, tokens.flip(0), topk=1, width=4)
-        self.assertEqual(plan.rows[0].token_ids, (ord("c"),))
-        self.assertEqual(plan.rows[1].token_ids, (1, 2, 3))
+        self.assertEqual(plan.rows[0].tokens, (ord("c"),))
+        self.assertEqual(plan.rows[1].tokens, (1, 2, 3))
 
     def test_host_tree_requires_current_roots(self):
         batch = self.batch([None, self.grammar()])
@@ -371,7 +372,7 @@ class TestGaaDWorker(CustomTestCase):
         self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
         wrapped.maybe_init_reasoning(False)
         plan = plan_model_batch(batch, tokens, topk=1, width=4)
-        self.assertEqual(plan.rows[0].token_ids[0], AB)
+        self.assertEqual(plan.rows[0].tokens[0], AB)
         batch.reqs[0].sampling_params.max_new_tokens = 1
         self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
         batch.reqs[0].sampling_params.max_new_tokens = 4
