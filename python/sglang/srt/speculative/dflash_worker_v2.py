@@ -3960,13 +3960,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        gaad_lens = host_tree = None
+        if get_spec().speculative_gaad:
+            from sglang.srt.speculative.gaad_adapter import merge_block_drafts
+
+            draft_tokens, gaad_lens, host_tree = merge_block_drafts(batch, draft_tokens)
+
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens)
         )
         # Must stay ahead of the target verify launch below.
-        host_tree = (
-            HostVerifyTree.from_block(draft_tokens) if verify.needs_host_tree else None
-        )
+        if verify.needs_host_tree and host_tree is None:
+            host_tree = HostVerifyTree.from_block(draft_tokens)
 
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
@@ -4103,7 +4108,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            cutoff_verify_lens=gaad_lens if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
         )
         accept = verify.commit(accept, logits_output=logits_output)

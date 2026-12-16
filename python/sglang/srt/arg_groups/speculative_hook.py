@@ -230,6 +230,45 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_gaad:
+        if cfg.speculative_algorithm != "DFLASH":
+            raise ValueError("--speculative-gaad requires static DFLASH.")
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            raise ValueError(
+                "--speculative-gaad requires SGLANG_RAGGED_VERIFY_MODE=static."
+            )
+        if cfg.device != "cuda" or get_platform().is_hip:
+            raise ValueError("--speculative-gaad requires CUDA.")
+        if cfg.grammar_backend not in (None, "xgrammar"):
+            raise ValueError("--speculative-gaad requires XGrammar.")
+        if (
+            cfg.tp_size != 1
+            or cfg.nnodes != 1
+            or cfg.pp_size != 1
+            or cfg.dp_size != 1
+            or attn_dp_enabled_of(cfg)
+            or cfg.disaggregation_mode != "null"
+        ):
+            raise ValueError(
+                "--speculative-gaad requires single-node CUDA TP1 "
+                "with PP=DP=1, no DP attention or disaggregation."
+            )
+        if (
+            cfg.speculative_adaptive
+            or cfg.speculative_use_rejection_sampling
+            or cfg.speculative_use_block_verification
+            or float(envs.SGLANG_SIMULATE_ACC_LEN.get()) > 0
+        ):
+            raise ValueError(
+                "--speculative-gaad requires fixed steps and greedy tree verification "
+                "without simulated acceptance."
+            )
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
