@@ -6,6 +6,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
+    get_spec,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
     mamba_track_grid,
@@ -807,13 +808,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return self.dllm_config is not None
 
     def grammar_needs_sync(self) -> bool:
-        """Whether a spec algorithm that cannot advance the grammar FSM inside
-        verify() needs this batch's result processed before the next schedule."""
-        return (
-            self.has_grammar
-            and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_sampling_barrier()
-        )
+        """Retire early unless the worker resolves the FSM before its first read."""
+        if not self.has_grammar or self.spec_algorithm.is_none():
+            return False
+        if not self.spec_algorithm.supports_sampling_barrier():
+            return True
+        return get_spec().speculative_gaad
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Whether a custom logit processor reads req.output_ids, which only result

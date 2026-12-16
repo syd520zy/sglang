@@ -1,7 +1,8 @@
-"""Standalone GaaD uses the host verify tree without a corpus or draft model."""
+"""Argument resolution for standalone GaaD and model-assisted grammar drafts."""
 
 import argparse
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -103,6 +104,92 @@ class TestGaaDArgs(CustomTestCase):
                 self.assertRaisesRegex(ValueError, error),
             ):
                 self.resolve(**overrides)
+
+
+class TestModelGrammarDraftArgs(CustomTestCase):
+    def test_opt_in_flag(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for enabled in (False, True):
+            argv = ["--model-path=dummy", "--speculative-algorithm=DSPARK"]
+            if enabled:
+                argv.append("--speculative-gaad")
+            args = ServerArgs.from_cli_args(parser.parse_args(argv))
+            self.assertIs(args.speculative_gaad, enabled)
+
+    def resolve(self, **overrides):
+        settings = dict(
+            model_path="dummy",
+            device="cuda",
+            speculative_algorithm="DSPARK",
+            speculative_gaad=True,
+            speculative_eagle_topk=1,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+        )
+        args = ServerArgs(**(settings | overrides))
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+        )
+        handle_speculative_decoding(args)
+        return args
+
+    def test_reject_ragged_verification(self):
+        with (
+            patch(
+                "sglang.srt.speculative.ragged_verify.read_ragged_verify_mode",
+                return_value="compact",
+            ),
+            self.assertRaisesRegex(ValueError, "RAGGED_VERIFY_MODE=static"),
+        ):
+            self.resolve()
+
+    def test_static_block_width_includes_root(self):
+        for device, tp in (("cuda", 1),):
+            with (
+                self.subTest(device=device, tp=tp),
+                patch(
+                    "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                    return_value=None,
+                ),
+            ):
+                config = self.resolve(
+                    device=device,
+                    tp_size=tp,
+                    speculative_num_steps=1,
+                    speculative_num_draft_tokens=None,
+                    speculative_draft_model_path="unused",
+                    speculative_draft_attention_backend="ascend"
+                    if device == "npu"
+                    else "triton",
+                    speculative_dspark_block_size=7,
+                )
+                self.assertEqual(
+                    resolution_result(config, "speculative_num_draft_tokens"), 8
+                )
+                self.assertTrue(resolution_result(config, "speculative_gaad"))
+
+    def test_incompatible_model_drafts(self):
+        for settings in (
+            {"speculative_algorithm": None},
+            {"speculative_algorithm": "GAAD"},
+            {"device": "cpu"},
+            {"device": "npu", "tp_size": 4},
+            {"device": "npu", "tp_size": 2, "nnodes": 2},
+            {"tp_size": 2},
+            {"pp_size": 2},
+            {"dp_size": 2},
+            {"grammar_backend": "outlines"},
+            {"speculative_adaptive": True},
+            {"speculative_use_rejection_sampling": True},
+            {"speculative_use_block_verification": True},
+            {"device": "npu"},
+        ):
+            with (
+                self.subTest(settings=settings),
+                self.assertRaisesRegex(ValueError, "--speculative-gaad"),
+            ):
+                self.resolve(**settings)
 
 
 if __name__ == "__main__":

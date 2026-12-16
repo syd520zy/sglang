@@ -257,3 +257,23 @@ def plan_model_batch(
             sum(sum(row.from_grammar) for row in plan.rows),
         )
     return plan
+
+
+def merge_block_drafts(
+    batch: ScheduleBatch, tokens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, HostVerifyTree | None]:
+    """Keep the fixed forward width and cut both host traversal and device accept."""
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+
+    width = tokens.shape[1]
+    plan = plan_model_batch(batch, tokens[:, 1:], topk=1, width=width)
+    if plan is None:
+        return tokens, None, None
+    staged = plan.stage(device=tokens.device)
+    merged = torch.cat((tokens[:, :1], staged.tokens.to(tokens.dtype)), dim=1)
+    lengths = np.array([len(row.token_ids) for row in plan.rows])
+    links = np.arange(1, width + 1, dtype=np.int64)
+    children = torch.from_numpy(np.where(links <= lengths[:, None], links, -1))
+    tree = HostVerifyTree.from_device(children, torch.full_like(children, -1), merged)
+    # A verification cutoff counts the root. The final logit supplies the bonus.
+    return merged, staged.valid_lens + 1, tree

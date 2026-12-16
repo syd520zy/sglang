@@ -24,7 +24,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
-from sglang.srt.speculative.gaad_adapter import plan_model_batch
+from sglang.srt.speculative.gaad_adapter import merge_block_drafts, plan_model_batch
 from sglang.srt.speculative.gaad_worker import GaaDWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -377,6 +377,27 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs[0].sampling_params.max_new_tokens = 4
         batch.sampling_info.facts = SamplingFacts(grammar=True)
         self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
+
+    def test_block_drafts_keep_root_and_cut_padding(self):
+        batch = self.batch([self.grammar(), None, self.grammar()])
+        batch.reqs[0].sampling_params.max_new_tokens = 4
+        batch.reqs[2].sampling_params.max_new_tokens = 2
+        tokens = torch.tensor([[122, 8, 9, 10]] * 3, dtype=torch.int32)
+        merged, lens, tree = merge_block_drafts(batch, tokens)
+        child, sibling, host = tree.resolve()
+        self.assertEqual(merged.dtype, tokens.dtype)
+        self.assertEqual(
+            merged.tolist(), [[122, AB, 99, 0], [122, 8, 9, 10], [122, 0, 0, 0]]
+        )
+        self.assertEqual(lens.tolist(), [3, 4, 1])
+        self.assertEqual(child.tolist(), [[1, 2, -1, -1], [1, 2, 3, -1], [-1] * 4])
+        self.assertTrue((sibling == -1).all())
+        self.assertTrue(torch.equal(host, merged))
+        self.assertEqual(tokens[0].tolist(), [122, 8, 9, 10])
+        original, lens, tree = merge_block_drafts(self.batch([None] * 3), tokens)
+        self.assertIs(original, tokens)
+        self.assertIsNone(lens)
+        self.assertIsNone(tree)
 
     def test_cuda_backend_selection(self):
         # Plan on the host without allocating any CUDA tensors.
