@@ -24,6 +24,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
+from sglang.srt.speculative.gaad_adapter import plan_model_batch
 from sglang.srt.speculative.gaad_worker import GaaDWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -321,6 +322,61 @@ class TestGaaDWorker(CustomTestCase):
         self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
         batch.has_grammar = True
         self.assertTrue(ScheduleBatch.grammar_needs_sync(batch))
+
+    def test_model_draft_budget_and_launch_order(self):
+        grammar = self.grammar()
+        batch = self.batch([None, grammar])
+        batch.reqs[1].sampling_params.max_new_tokens = 4
+        tokens = torch.tensor([[1, 2, 3], [AB, ord("!"), ord("x")]])
+        plan = plan_model_batch(batch, tokens, topk=1, width=4)
+        self.assertEqual(plan.rows[0].token_ids, (1, 2, 3))
+        self.assertEqual(plan.rows[1].token_ids, (AB, ord("c")))
+        self.assertEqual(grammar.accepted_tokens, [ord("z")])
+        staged = plan.stage(device=torch.device("cpu"))
+        children = torch.tensor([[1, 2, 3, -1], [1, 2, 3, -1]])
+        staged.limit_children(children)
+        self.assertEqual(children.tolist(), [[1, 2, 3, -1], [1, 2, -1, -1]])
+
+        grammar.accept_token(AB)
+        batch.reqs[1].output_ids.append(AB)
+        batch.reqs.reverse()
+        batch.sampling_info.grammars.reverse()
+        plan = plan_model_batch(batch, tokens.flip(0), topk=1, width=4)
+        self.assertEqual(plan.rows[0].token_ids, (ord("c"),))
+        self.assertEqual(plan.rows[1].token_ids, (1, 2, 3))
+
+    def test_host_tree_requires_current_roots(self):
+        batch = self.batch([None, self.grammar()])
+        for req in batch.reqs:
+            req.inflight_steps = 1
+        batch.reqs[0].output_ids.append(42)
+        batch.reqs[1].sampling_params.max_new_tokens = 3
+        tokens = torch.tensor([[2, 3, 4], [8, 9, 10]])
+        plan = plan_model_batch(batch, tokens, topk=1, width=4)
+        children, siblings, ids = plan.host_tree(batch).resolve()
+        self.assertEqual(ids.tolist(), [[42, 2, 3, 4], [122, AB, 0, 0]])
+        self.assertEqual(children.tolist(), [[1, 2, 3, -1], [1, -1, -1, -1]])
+        self.assertTrue((siblings == -1).all())
+        batch.reqs[0].inflight_steps = 2
+        self.assertIsNone(plan.host_tree(batch))
+        batch.reqs[0].inflight_steps = 1
+        batch.reqs[0].output_ids.clear()
+        self.assertIsNone(plan.host_tree(batch))
+
+    def test_model_draft_bypass(self):
+        wrapped = ReasonerGrammarObject(self.grammar(), think_end_ids=[63])
+        wrapped.maybe_init_reasoning(True)
+        batch = self.batch([wrapped])
+        tokens = torch.tensor([[1, 2, 3]])
+        self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
+        wrapped.maybe_init_reasoning(False)
+        plan = plan_model_batch(batch, tokens, topk=1, width=4)
+        self.assertEqual(plan.rows[0].token_ids[0], AB)
+        batch.reqs[0].sampling_params.max_new_tokens = 1
+        self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
+        batch.reqs[0].sampling_params.max_new_tokens = 4
+        batch.sampling_info.facts = SamplingFacts(grammar=True)
+        self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
 
     def test_cuda_backend_selection(self):
         # Plan on the host without allocating any CUDA tensors.

@@ -25,6 +25,7 @@ def plan_grammar_draft(
     max_draft_tokens: int,
     remaining_tokens: int,
     draft_tokens: Sequence[int] = (),
+    first_jump: Sequence[int] | None = None,
 ) -> GrammarDraft:
     """Merge XGrammar jumps with an optional linear draft on the host.
 
@@ -40,7 +41,11 @@ def plan_grammar_draft(
         start = len(tokens)
         # XGrammar returns a read-only jump. The budget caps the returned
         # draft, not the length of the jump computed by XGrammar.
-        jump = cursor.find_jump_forward_tokens()
+        jump = (
+            first_jump
+            if start == 0 and first_jump is not None
+            else cursor.find_jump_forward_tokens()
+        )
         if jump:
             for pos, token in enumerate(jump[: limit - start], start):
                 if not 0 <= token < vocab_size:
