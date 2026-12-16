@@ -38,6 +38,7 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_for_v2_verify,
 )
 from sglang.srt.utils import is_cpu
+from sglang.srt.utils.device import async_h2d_tensor
 
 _is_cpu = is_cpu()
 
@@ -47,6 +48,22 @@ logger = logging.getLogger(__name__)
 USE_FULL_MASK = True
 # Tail of each request's context inserted into the trie once its prefill ends.
 NGRAM_EXTEND_PROMPT_WINDOW = 1024
+
+
+def _expand_tree_mask(
+    tree_mask: torch.Tensor, seq_lens_cpu: torch.Tensor, width: int
+) -> torch.Tensor:
+    """Prefix each query's tree row with its visible KV history.
+
+    Keep the compact mask on the device. Only the offsets depend on the
+    per-request history, so avoid a separate fill and cat for every request.
+    """
+    strides = seq_lens_cpu.numpy().astype(np.int64) + width
+    ends = np.cumsum(np.repeat(strides, width))
+    indices = ends[:, None] + np.arange(-width, 0)
+    dst = torch.ones(int(ends[-1]), dtype=tree_mask.dtype, device=tree_mask.device)
+    slots = async_h2d_tensor(torch.from_numpy(indices.ravel()), tree_mask.device)
+    return dst.scatter_(0, slots, tree_mask.flatten())
 
 
 def _derive_tree_links(
@@ -80,6 +97,7 @@ def _derive_tree_links(
 class NGRAMWorker(BaseSpecWorker):
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _uses_ngram_corpus = True
+    _use_gaad = False
     uses_causal_verify = False
 
     def alloc_memory_pool(self, **kwargs):
@@ -116,6 +134,7 @@ class NGRAMWorker(BaseSpecWorker):
             return
 
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
+        self._use_gaad = get_spec().speculative_gaad
         # rids of the last decode batch; used to erase corpus match state for
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
@@ -172,6 +191,10 @@ class NGRAMWorker(BaseSpecWorker):
         )
 
     def add_external_corpus(self, corpus_id: str, token_chunks: list[list[int]]) -> int:
+        if self._use_gaad:
+            raise ValueError(
+                "--speculative-gaad does not support external NGRAM corpora."
+            )
         return self.ngram_corpus.load_external_corpus_named(corpus_id, token_chunks)
 
     def commit_corpus_load(self, corpus_id: str, loaded_token_count: int) -> None:
@@ -311,6 +334,10 @@ class NGRAMWorker(BaseSpecWorker):
         assert total_draft_token_num == bs * self.draft_token_num, (
             f"{total_draft_token_num=}, {bs=}, {self.draft_token_num=}"
         )
+        if self._use_gaad:
+            from sglang.srt.speculative.gaad_adapter import merge_ngram_drafts
+
+            return merge_ngram_drafts(batch, req_drafts, mask)
         return req_drafts, mask
 
     _host_tree_links = staticmethod(_derive_tree_links)
@@ -342,7 +369,15 @@ class NGRAMWorker(BaseSpecWorker):
         # Pre-sync: only needs seq_lens_cpu, so build before the blocking
         # accept sync inside _prepare_draft_tokens.
         ones_masks = None
-        if USE_FULL_MASK and not _is_cpu and self._uses_ngram_corpus:
+        expand_once = (
+            self._uses_ngram_corpus and self._use_gaad and tree_mask.is_cuda and bs > 1
+        )
+        if (
+            USE_FULL_MASK
+            and not _is_cpu
+            and self._uses_ngram_corpus
+            and not expand_once
+        ):
             ones_masks = [
                 torch.ones(
                     (self.draft_token_num, batch.seq_lens_cpu[i]),
@@ -422,7 +457,9 @@ class NGRAMWorker(BaseSpecWorker):
             # The tree is already on the device. GaaD only knows the row
             # width after planning, so pad it with the visible prefix here.
             rows = tree_mask.view(bs, width, width)
-            if ones_masks is None:
+            if expand_once:
+                tree_mask = _expand_tree_mask(tree_mask, batch.seq_lens_cpu, width)
+            elif ones_masks is None:
                 tree_mask = torch.cat(
                     [
                         torch.nn.functional.pad(row, (prefix, 0), value=True).flatten()

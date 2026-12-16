@@ -257,3 +257,80 @@ def plan_model_batch(
             sum(sum(row.from_grammar) for row in plan.rows),
         )
     return plan
+
+
+def merge_ngram_drafts(
+    batch: ScheduleBatch, tokens: np.ndarray, mask: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rewrite only live grammar rows of a breadth-one BFS result on the host."""
+    info = batch.sampling_info
+    if not info.facts.all_greedy or not info.grammars:
+        return tokens, mask
+    bs = len(batch.reqs)
+    rows = tokens.reshape(bs, -1)
+    width = rows.shape[1]
+    trees = mask.reshape(bs, width, width)
+    # Breadth one applies per trie anchor. Merging different anchors can
+    # still produce siblings. Only extend a single contiguous path.
+    # fillResult appends zero-valued root children. A zero below a real
+    # parent is unambiguous. Leave a lone ambiguous zero to the target.
+    sizes = trees.sum(axis=2)
+    columns = np.arange(width)
+    last_nodes = np.where((rows != 0) | (sizes > 2), columns, 0).max(axis=1)
+    triangle = None
+    for i, req in enumerate(batch.reqs):
+        remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
+        last = int(last_nodes[i])
+        # A full corpus tree has no room for an extension. The ordinary
+        # masked target verification still rejects any illegal prediction.
+        if last == width - 1 and remaining >= width:
+            continue
+        matcher = active_matcher(info.grammars[i])
+        if matcher is None or remaining < 1:
+            continue
+        if sizes[i, last] != last + 1:
+            # The last live node does not see every preceding node.
+            # Cap branches by path length, not by their physical index.
+            cut = (columns > last) | (sizes[i] > remaining)
+            rows[i, cut] = 0
+            trees[i, cut] = 0
+            trees[i, cut, cut] = 1
+            continue
+        depth = last
+        # A grammar jump can encode the same text with different token
+        # boundaries. Keep the corpus prefix and only extend at its end.
+        limit = min(width - 1, remaining - 1)
+        n = min(depth, limit)
+        prefix = n
+        if n < limit:
+            cursor = matcher.fork() if n else matcher
+            for j, token in enumerate(rows[i, 1 : n + 1].tolist()):
+                if cursor.is_terminated() or not cursor.accept_token(token):
+                    prefix = n = j
+                    break
+            if not cursor.is_terminated():
+                jump = cursor.find_jump_forward_tokens() or ()
+                for token in jump[: limit - n]:
+                    if not 0 <= token < info.vocab_size:
+                        break
+                    n += 1
+                    rows[i, n] = token
+        if n < depth:
+            rows[i, n + 1 :] = 0
+        # Short rows must lose the corpus's root-to-padding edges even if
+        # there was no change in the prefix. Full chains need no mask edits.
+        if n < width - 1 or depth < n:
+            if triangle is None:
+                triangle = np.tri(width, dtype=trees.dtype)
+            trees[i, : n + 1] = triangle[: n + 1]
+            trees[i, n + 1 :] = 0
+            np.fill_diagonal(trees[i, n + 1 :, n + 1 :], 1)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "GaaD NGRAM draft: width=%d depth=%d valid=%d grammar=%d",
+                width,
+                depth,
+                n,
+                n - prefix,
+            )
+    return tokens, mask

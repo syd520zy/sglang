@@ -24,7 +24,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_worker, ngram_worker, spec_utils
-from sglang.srt.speculative.gaad_adapter import plan_model_batch
+from sglang.srt.speculative.gaad_adapter import merge_ngram_drafts, plan_model_batch
 from sglang.srt.speculative.gaad_worker import GaaDWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -377,6 +377,105 @@ class TestGaaDWorker(CustomTestCase):
         batch.reqs[0].sampling_params.max_new_tokens = 4
         batch.sampling_info.facts = SamplingFacts(grammar=True)
         self.assertIsNone(plan_model_batch(batch, tokens, topk=1, width=4))
+
+    def test_ngram_expand_mask_with_variable_prefixes(self):
+        tree = np.stack([np.tri(4, dtype=bool), np.eye(4, dtype=bool)])
+        tree[1, 1, 0] = True
+        tree[1, 2, 0] = True  # Second child of the root.
+        lengths = torch.tensor([0, 7], dtype=torch.int32)
+        expected = torch.cat(
+            [
+                torch.nn.functional.pad(
+                    torch.from_numpy(row), (n, 0), value=True
+                ).flatten()
+                for row, n in zip(tree, lengths.tolist())
+            ]
+        )
+        mask = ngram_worker._expand_tree_mask(
+            torch.from_numpy(tree).flatten(), lengths, 4
+        )
+        torch.testing.assert_close(mask, expected)
+
+    def test_ngram_merged_anchors_keep_siblings_and_cap_by_depth(self):
+        # Two root children from different trie anchors. Node 3 follows
+        # node 1, skipping its sibling. Its zero ID is a real candidate.
+        batch = self.batch([self.grammar("z[xy]abc") for _ in range(3)])
+        # One emitted root, one candidate and a target bonus.
+        batch.reqs[1].sampling_params.max_new_tokens = 3
+        tokens = np.tile([122, 120, 121, 0, 0], (3, 1))
+        mask = np.tile(np.eye(5, dtype=bool), (3, 1, 1))
+        mask[:, :, 0] = True
+        mask[:, 3, 1] = True
+        tokens[2, 4] = 98
+        mask[2, 4, 2] = True
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        self.assertEqual(ids.reshape(3, 5)[:, 2].tolist(), [121] * 3)
+        child, sibling = ngram_worker._derive_tree_links(tree, 3, 5)
+        self.assertEqual(child[:, 1].tolist(), [3, -1, 3])
+        self.assertEqual(child[:, 2].tolist(), [-1, -1, 4])
+        self.assertEqual(sibling[:, 1].tolist(), [2] * 3)
+        self.assertEqual(sibling[:, 2].tolist(), [-1] * 3)
+
+    def test_ngram_unchanged_prefix_still_disconnects_padding(self):
+        batch = self.batch([self.grammar("z[xy][ab]"), self.grammar("z[xy]abc")])
+        tokens = np.array([[122, 120, 0, 0], [122, 120, AB, 99]], dtype=np.int64)
+        mask = np.array([np.eye(4), np.tri(4)], dtype=np.int64)
+        mask[0, :, 0] = 1
+        expected = tokens.copy()
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        np.testing.assert_array_equal(ids, expected.ravel())
+        child, sibling = ngram_worker._derive_tree_links(tree, 2, 4)
+        self.assertEqual(child.tolist(), [[1, -1, -1, -1], [1, 2, 3, -1]])
+        self.assertTrue((sibling == -1).all())
+
+    def test_ngram_extension_and_padding(self):
+        batch = self.batch([self.grammar(), None, self.grammar()])
+        batch.reqs[0].sampling_params.max_new_tokens = 4
+        batch.reqs[2].sampling_params.max_new_tokens = 2
+        tokens = np.array(
+            [[122, 0, 0, 0], [122, 1, 2, 0], [122, AB, 99, 0]], dtype=np.int32
+        )
+        mask = np.tile(np.eye(4, dtype=bool), (3, 1, 1))
+        mask[:, :, 0] = True
+        mask[1:, 2, 1] = True
+        before = mask[1].copy()
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        self.assertEqual(
+            ids.reshape(3, 4).tolist(),
+            [[122, AB, 99, 0], [122, 1, 2, 0], [122, 0, 0, 0]],
+        )
+        self.assertTrue(np.array_equal(tree.reshape(3, 4, 4)[1], before))
+        child, sibling = ngram_worker._derive_tree_links(tree, 3, 4)
+        self.assertEqual(child[0].tolist(), [1, 2, -1, -1])
+        self.assertEqual(child[2].tolist(), [-1] * 4)
+        self.assertTrue((sibling[[0, 2]] == -1).all())
+
+    def test_ngram_preserves_alternate_tokenization(self):
+        # XGrammar can jump to the single token AB. A corpus spelling it
+        # with two tokens must keep the rest of that matching chain.
+        grammars = [self.grammar(), self.grammar()]
+        batch = self.batch(grammars)
+        tokens = np.array([[122, 97, 98, 99], [122, 97, 98, 0]], dtype=np.int64)
+        mask = np.tile(np.tri(4, dtype=bool), (2, 1, 1))
+        mask[1, 3, 1:3] = False
+        ids, tree = merge_ngram_drafts(batch, tokens.ravel(), mask.ravel())
+        self.assertEqual(ids.reshape(2, 4).tolist(), [[122, 97, 98, 99]] * 2)
+        self.assertEqual(tree.reshape(2, 4, 4).tolist(), [np.tri(4).tolist()] * 2)
+        for grammar in grammars:
+            self.assertEqual(grammar.accepted_tokens, [122])
+
+    def test_ngram_preserves_dynamic_choice_and_rejects_external_corpus(self):
+        batch = self.batch([self.grammar("z[xy]abc")])
+        tokens = np.array([122, 120, 0, 0], dtype=np.int64)
+        mask = np.eye(4, dtype=np.int64)
+        mask[:, 0] = 1
+        ids, tree = merge_ngram_drafts(batch, tokens, mask.ravel())
+        self.assertEqual(ids.tolist(), [122, 120, AB, 99])
+        self.assertTrue(np.array_equal(tree.reshape(4, 4), np.tri(4)))
+        worker = object.__new__(ngram_worker.NGRAMWorker)
+        worker._use_gaad = True
+        with self.assertRaisesRegex(ValueError, "external NGRAM"):
+            worker.add_external_corpus("test", [[1, 2]])
 
     def test_cuda_backend_selection(self):
         # Plan on the host without allocating any CUDA tensors.

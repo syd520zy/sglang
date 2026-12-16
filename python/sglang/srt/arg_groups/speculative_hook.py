@@ -230,6 +230,50 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_gaad:
+        if cfg.speculative_algorithm != "NGRAM":
+            raise ValueError("--speculative-gaad requires linear NGRAM BFS.")
+        if (
+            cfg.speculative_ngram_match_type != "BFS"
+            or cfg.speculative_ngram_min_bfs_breadth != 1
+            or cfg.speculative_ngram_max_bfs_breadth != 1
+            or cfg.speculative_ngram_external_corpus_path is not None
+            or (
+                cfg.speculative_num_draft_tokens is not None
+                and cfg.speculative_num_draft_tokens < 2
+            )
+        ):
+            raise ValueError(
+                "--speculative-gaad requires linear NGRAM BFS (both breadths 1), "
+                "at least two slots and no external corpus."
+            )
+        if cfg.device != "cuda" or get_platform().is_hip:
+            raise ValueError("--speculative-gaad requires CUDA.")
+        if cfg.grammar_backend not in (None, "xgrammar"):
+            raise ValueError("--speculative-gaad requires XGrammar.")
+        if (
+            cfg.tp_size != 1
+            or cfg.nnodes != 1
+            or cfg.pp_size != 1
+            or cfg.dp_size != 1
+            or attn_dp_enabled_of(cfg)
+            or cfg.disaggregation_mode != "null"
+        ):
+            raise ValueError(
+                "--speculative-gaad requires single-node CUDA TP1 "
+                "with PP=DP=1, no DP attention or disaggregation."
+            )
+        if (
+            cfg.speculative_adaptive
+            or cfg.speculative_use_rejection_sampling
+            or cfg.speculative_use_block_verification
+            or float(envs.SGLANG_SIMULATE_ACC_LEN.get()) > 0
+        ):
+            raise ValueError(
+                "--speculative-gaad requires fixed steps and greedy tree verification "
+                "without simulated acceptance."
+            )
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
