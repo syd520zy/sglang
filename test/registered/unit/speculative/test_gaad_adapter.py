@@ -45,19 +45,17 @@ class TestLinearDrafts(CustomTestCase):
                 GrammarMatcher(self.ctx),
             ],
             remaining_tokens=[9, 9, 9, 3, 1],
-            vocab_size=256,
+            target_vocab_size=256,
             width=9,
             topk=1,
             all_greedy=True,
         )
         self.assertEqual(
-            [bytes(row.token_ids) for row in plan.rows],
+            [bytes(row.tokens) for row in plan.rows],
             [b"xcd", b"xcdz", b"", b"ab", b""],
         )
         self.assertTrue(matcher.accept_token(ord("y")))
-        self.assertEqual(plan.rows[0].from_grammar, (False, False, True))
-        self.assertEqual(plan.rows[1].from_grammar, (False,) * 4)
-        self.assertFalse(any(plan.rows[3].from_grammar))
+        self.assertEqual([row.num_model_tokens for row in plan.rows], [2, 4, 0, 2, 0])
         staged = plan.stage(device=CPU, pad_token=255)
         self.assertEqual(staged.tokens.dtype, torch.int64)
         self.assertEqual(staged.valid_lens.dtype, torch.int32)
@@ -79,11 +77,14 @@ class TestLinearDrafts(CustomTestCase):
                     model_drafts=[b"x"],
                     matchers=[GrammarMatcher(self.ctx)],
                     remaining_tokens=[remaining],
-                    vocab_size=256,
+                    target_vocab_size=256,
                     width=width,
                 )
-                self.assertEqual(plan.rows[0].token_ids, tuple(expected))
-                self.assertEqual(plan.count_grammar_accept([2]), 0)
+                self.assertEqual(plan.rows[0].tokens, tuple(expected))
+                for accepted in range(len(expected) + 1):
+                    self.assertEqual(
+                        plan.count_grammar_accept([accepted + 1]), max(0, accepted - 1)
+                    )
 
     def test_bypass_before_copy(self):
         matcher = GrammarMatcher(self.ctx)
@@ -98,7 +99,7 @@ class TestLinearDrafts(CustomTestCase):
                         draft_tokens=torch.tensor([[1]]),
                         matchers=[grammar],
                         remaining_tokens=[9],
-                        vocab_size=256,
+                        target_vocab_size=256,
                         width=4,
                         topk=topk,
                         all_greedy=greedy,
@@ -118,7 +119,7 @@ class TestLinearDrafts(CustomTestCase):
             matchers=[None],
             remaining_tokens=[3],
             width=4,
-            vocab_size=256,
+            target_vocab_size=256,
         )
         for changes in (
             dict(model_drafts=[]),
@@ -129,7 +130,7 @@ class TestLinearDrafts(CustomTestCase):
             dict(remaining_tokens=[0]),
             dict(remaining_tokens=[3, 3]),
             dict(width=1),
-            dict(vocab_size=0),
+            dict(target_vocab_size=0),
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 plan_draft_rows(**(args | changes))
