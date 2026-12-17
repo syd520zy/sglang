@@ -1188,13 +1188,31 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
 
+        gaad_lens = None
+        host_tree = None
+        if (
+            batch.has_grammar
+            and get_spec().speculative_gaad
+            and batch.sampling_info.facts.all_greedy
+        ):
+            from sglang.srt.speculative.gaad_adapter import merge_block_drafts
+
+            # Resolve the last step after launching the draft, before reading the matcher.
+            barrier = self.target_worker.sampling_barrier
+            pending = barrier(include_grammar=True) if barrier is not None else None
+            verify_ids_2d, gaad_lens, host_tree = merge_block_drafts(
+                batch, verify_ids_2d, pending=pending
+            )
+            if gaad_lens is not None:
+                # Finalization reads the draft separately from the target inputs.
+                draft_tokens = verify_ids_2d[:, 1:].contiguous()
+
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
         )
         # Must stay ahead of the target verify launch below.
-        host_tree = (
-            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
-        )
+        if verify.needs_host_tree and host_tree is None:
+            host_tree = HostVerifyTree.from_block(verify_ids_2d)
 
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
@@ -1203,6 +1221,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
             and sampling_info.facts.all_greedy
+            and gaad_lens is None
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not facts.edits_logits
@@ -1272,6 +1291,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             assert not facts.edits_logits
         accept = self._verify_executor.accept_and_finalize(
             folded_accept=folded_accept,
+            cutoff_verify_lens=gaad_lens,
             bs=bs,
             verify_ids_2d=verify_ids_2d,
             target_logits=target_logits,
