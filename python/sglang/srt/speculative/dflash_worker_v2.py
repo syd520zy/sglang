@@ -3253,6 +3253,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        check_gaad_tp: bool = False,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3315,7 +3316,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            # Compare independent decisions before a broadcast can hide drift.
+            if not check_gaad_tp:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if cutoff_verify_lens is not None:
                 num_correct_drafts, bonus_tokens, cap_trim_lens = AcceptGreedy.execute(
                     candidates=candidates,
@@ -3363,6 +3366,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                         candidates=candidates,
                         target_predict=target_predict,
                     )
+                )
+            if check_gaad_tp:
+                from sglang.srt.speculative.gaad_tp import check_tp_block_verify
+
+                check_tp_block_verify(
+                    candidates,
+                    cutoff_verify_lens,
+                    num_correct_drafts,
+                    bonus_tokens,
+                    get_parallel().tp_group,
                 )
         if accept_tokens is None:
             if self._use_triton_accept_bonus:
@@ -4245,6 +4258,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
             cutoff_verify_lens=gaad_lens if layout is None else layout.verify_lens,
+            check_gaad_tp=(
+                _is_npu
+                and get_spec().speculative_gaad
+                and batch.has_grammar
+                and batch.sampling_info.facts.all_greedy
+                and get_parallel().tp_group.world_size == 2
+            ),
             sparse_support=sparse_support,
         )
         accept = verify.commit(accept, logits_output=logits_output)

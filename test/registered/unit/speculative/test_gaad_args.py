@@ -141,16 +141,26 @@ class TestDFlashGaaDArgs(CustomTestCase):
             )
         )
         self.enterContext(envs.SGLANG_RAGGED_VERIFY_MODE.override("static"))
-        cfg = self.resolve(speculative_draft_model_path="draft")
-        self.assertEqual(cfg.speculative_algorithm, "DFLASH")
-        self.assertEqual(cfg.speculative_num_draft_tokens, 16)
-        self.assertTrue(cfg.speculative_gaad)
+        for device, tp in (("cuda", 1), ("npu", 1), ("npu", 2)):
+            with self.subTest(device=device, tp=tp):
+                cfg = self.resolve(
+                    device=device,
+                    tp_size=tp,
+                    speculative_draft_model_path="draft",
+                    speculative_draft_attention_backend="ascend"
+                    if device == "npu"
+                    else "triton",
+                )
+                self.assertEqual(cfg.speculative_algorithm, "DFLASH")
+                self.assertEqual(cfg.speculative_num_draft_tokens, 16)
+                self.assertTrue(cfg.speculative_gaad)
 
     def test_incompatible_options(self):
         for options in (
             dict(speculative_algorithm=None),
             dict(speculative_algorithm="GAAD"),
             dict(device="cpu"),
+            dict(device="npu", tp_size=4),
             dict(tp_size=2),
             dict(grammar_backend="outlines"),
             dict(speculative_use_rejection_sampling=True),
