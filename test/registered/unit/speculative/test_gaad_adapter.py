@@ -178,6 +178,65 @@ class TestCombinedGaaD(CustomTestCase):
             with self.subTest(ids=ids), self.assertRaises(ValueError):
                 plan_model_batch(batch, ids, topk=1, width=4)
 
+    def test_mtp_overlap_counts_pending_tokens_before_building_tree(self):
+        from sglang.srt.speculative import eagle_worker_common as eagle
+
+        batch = batch_for(self.grammar())
+        batch.has_grammar = True
+        batch.forward_mode = NS(is_idle=lambda: False)
+        batch.seq_lens = torch.tensor([1])
+        batch.seq_lens_sum = 1
+        req = batch.reqs[0]
+        req.inflight_steps = 2
+        req.sampling_params.max_new_tokens = 5
+
+        def barrier(*, include_grammar):
+            self.assertTrue(include_grammar)
+            return {req: [10, 11]}
+
+        # Replace only the CUDA tree builder with a full linear chain.
+        def chain(roots, parents, scores, drafts, *args, **kwargs):
+            return (
+                torch.ones(4, dtype=torch.bool),
+                torch.arange(4),
+                torch.arange(4).view(1, 4),
+                torch.tensor([[1, 2, 3, -1]]),
+                torch.full((1, 4), -1),
+                torch.cat((roots[:, None], drafts), dim=1).flatten(),
+            )
+
+        worker = NS(
+            sampling_barrier=barrier,
+            model_runner=NS(attn_backend=NS(verify_mask=None)),
+        )
+        with patch.object(eagle, "build_tree_kernel_efficient", chain):
+            for enabled in (False, True):
+                with self.subTest(enabled=enabled):
+                    verify = eagle.build_eagle_verify_input(
+                        batch=batch,
+                        draft_input=NS(bonus_tokens=torch.tensor([ord("z")])),
+                        parent_list=torch.tensor([[0, 1]]),
+                        top_scores_index=torch.arange(3).view(1, 3),
+                        draft_tokens=torch.tensor([list(b"xcd")]),
+                        draft_probs=None,
+                        target_worker=worker,
+                        topk=1,
+                        num_steps=3,
+                        num_draft_tokens=4,
+                        tree_mask_mode=eagle.TreeMaskMode.FULL_MASK,
+                        device="cpu",
+                        use_gaad=enabled,
+                    )
+                    self.assertEqual(
+                        verify.draft_token.tolist(),
+                        [ord("z"), ord("x"), 0, 0] if enabled else list(b"zxcd"),
+                    )
+                    self.assertEqual(
+                        verify.retrieve_next_token.tolist(),
+                        [[1, -1, -1, -1]] if enabled else [[1, 2, 3, -1]],
+                    )
+                    self.assertIsNone(verify.host_tree)
+
 
 if __name__ == "__main__":
     unittest.main()

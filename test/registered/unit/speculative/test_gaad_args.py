@@ -1,6 +1,8 @@
-"""Standalone GaaD uses the host verify tree without a corpus or draft model."""
+"""Argument resolution for standalone and combined GaaD."""
 
+import argparse
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -99,6 +101,59 @@ class TestGaaDArgs(CustomTestCase):
         ]
         for options, error in cases:
             with self.subTest(**options), self.assertRaisesRegex(ValueError, error):
+                self.resolve(**options)
+
+
+class TestMTPGaaDArgs(CustomTestCase):
+    def test_opt_in(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        argv = ["--model-path=dummy", "--speculative-algorithm=NEXTN"]
+        self.assertFalse(parser.parse_args(argv).speculative_gaad)
+        args = ServerArgs.from_cli_args(
+            parser.parse_args([*argv, "--speculative-gaad"])
+        )
+        self.assertTrue(args.speculative_gaad)
+
+    def resolve(self, **overrides):
+        settings = dict(
+            model_path="dummy",
+            device="cuda",
+            speculative_algorithm="NEXTN",
+            speculative_gaad=True,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            speculative_eagle_topk=1,
+        )
+        args = ServerArgs(**(settings | overrides))
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+        )
+        handle_speculative_decoding(args)
+        return resolved_view(args)
+
+    def test_model_verify_width_includes_root(self):
+        cfg = self.resolve()
+        self.assertEqual(cfg.speculative_algorithm, "EAGLE")
+        self.assertEqual(cfg.speculative_num_draft_tokens, 4)
+        self.assertTrue(cfg.speculative_gaad)
+
+    def test_incompatible_options(self):
+        for options in (
+            dict(speculative_algorithm=None),
+            dict(speculative_algorithm="GAAD"),
+            dict(device="cpu"),
+            dict(tp_size=2),
+            dict(grammar_backend="outlines"),
+            dict(speculative_use_rejection_sampling=True),
+            dict(speculative_use_block_verification=True),
+            dict(speculative_adaptive=True),
+            dict(speculative_eagle_topk=2),
+        ):
+            with (
+                self.subTest(**options),
+                self.assertRaisesRegex(ValueError, "--speculative-gaad"),
+            ):
                 self.resolve(**options)
 
 
