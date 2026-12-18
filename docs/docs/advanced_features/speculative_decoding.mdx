@@ -713,6 +713,12 @@ Draft execution stays eager; eligible target verify batches can use CUDA graphs.
 The scheduler separates prefill and verify rounds across DP ranks. Keep the
 experimental `SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION` setting disabled.
 
+### DSpark with XGrammar
+
+For greedy DSpark decoding with XGrammar on a single CUDA GPU, add `--speculative-gaad`
+to the native launch. Set `SGLANG_RAGGED_VERIFY_MODE=static` and keep the draft model's
+block size. DP attention is unsupported in this mode.
+
 ### DSpark with DP attention and DeepEP
 
 On NVIDIA Hopper (SM90), DSpark can use attention DP with DeepEP when the draft
