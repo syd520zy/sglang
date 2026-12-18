@@ -450,6 +450,10 @@ model and workload to measure the effect on latency and throughput.
 
 ## Multi Token Prediction
 
+For greedy MTP decoding with XGrammar on a single CUDA GPU, add `--speculative-gaad`
+to the `NEXTN` launch. Use fixed steps and `--speculative-eagle-topk 1`.
+Three draft steps use four verification slots including the root.
+
 We support [MTP (Multi-Token Prediction)](https://arxiv.org/pdf/2404.19737) in SGLang by using speculative decoding. We use `XiaomiMiMo/MiMo-7B-RL` as an example here (for DeepSeek MTP usage, refer to [DeepSeek-V3.2 cookbook §4.2.3](/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2#4-2-3-multi-token-prediction-eagle-speculative-decoding)).
 
 ```bash Command
