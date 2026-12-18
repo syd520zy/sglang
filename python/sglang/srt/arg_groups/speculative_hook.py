@@ -244,6 +244,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_gaad:
+        _validate_combined_gaad(cfg)
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
@@ -354,6 +357,38 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def _validate_combined_gaad(cfg) -> None:
+    """Validate the resolved model algorithm independently of standalone GAAD."""
+    if cfg.speculative_algorithm != "EAGLE":
+        raise ValueError("--speculative-gaad requires NEXTN/EAGLE.")
+    if cfg.device != "cuda" or get_platform().is_hip:
+        raise ValueError("--speculative-gaad requires CUDA.")
+    if cfg.grammar_backend not in (None, "xgrammar"):
+        raise ValueError("--speculative-gaad requires XGrammar.")
+    if (
+        cfg.tp_size != 1
+        or cfg.nnodes != 1
+        or cfg.pp_size != 1
+        or cfg.dp_size != 1
+        or attn_dp_enabled_of(cfg)
+        or cfg.disaggregation_mode != "null"
+    ):
+        raise ValueError(
+            "--speculative-gaad requires single-node CUDA TP1 "
+            "with PP=DP=1, no DP attention or disaggregation."
+        )
+    if (
+        cfg.speculative_adaptive
+        or cfg.speculative_use_rejection_sampling
+        or cfg.speculative_use_block_verification
+        or float(envs.SGLANG_SIMULATE_ACC_LEN.get()) > 0
+    ):
+        raise ValueError(
+            "--speculative-gaad requires fixed steps and greedy verification "
+            "without simulated acceptance."
+        )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
@@ -1609,7 +1644,30 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
 
     _handle_iquest_q1_mtp_draft(server_args)
     _fall_back_xpu_draft_attention_for_head_size(server_args)
-    if not cfg.speculative_adaptive and cfg.speculative_num_steps is None:
+    if cfg.speculative_gaad:
+        if cfg.speculative_eagle_topk not in (None, 1):
+            raise ValueError("--speculative-gaad requires --speculative-eagle-topk 1.")
+        steps = cfg.speculative_num_steps
+        width = cfg.speculative_num_draft_tokens
+        if width is not None and width < 2:
+            raise ValueError(
+                "--speculative-gaad requires a root and at least one draft slot."
+            )
+        if steps is None:
+            if width is not None:
+                steps = width - 1
+            else:
+                steps, _, _ = _auto_choose_speculative_params(server_args, model_arch)
+        if steps < 1:
+            raise ValueError("--speculative-gaad requires at least one draft step.")
+        declare_resolution(
+            server_args,
+            "_handle_eagle_family.gaad_chain",
+            speculative_num_steps=steps,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=width if width is not None else steps + 1,
+        )
+    elif not cfg.speculative_adaptive and cfg.speculative_num_steps is None:
         assert (
             cfg.speculative_eagle_topk is None
             and cfg.speculative_num_draft_tokens is None
@@ -1966,7 +2024,11 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm == "STANDALONE":
         return (3, 1, 4)
-    if model_arch in ("LlamaForCausalLM", "Grok1ForCausalLM", "Grok1VForCausalLM"):
+    if not cfg.speculative_gaad and model_arch in (
+        "LlamaForCausalLM",
+        "Grok1ForCausalLM",
+        "Grok1VForCausalLM",
+    ):
         return (5, 4, 8)
     elif model_arch == ERNIE5_5_MOE_ARCH:
         # One ECHO step; the cookbook's low-latency recipes pass 2.

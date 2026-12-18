@@ -1015,6 +1015,15 @@ requests, pass `--enable-mixed-chunk` with overlap scheduling enabled.
 One slot holds the last committed token, leaving up to seven proposals at the default width.
 GaaD supports CUDA and CPU. It does not support DP attention, disaggregated serving, or Qwen4 with PLE enabled.
 
+### Extend model drafts with XGrammar
+
+Add `--speculative-gaad` to a greedy `NEXTN` (MTP) launch with `--grammar-backend xgrammar`.
+The planner keeps the grammar-valid prefix and fills the remaining draft slots
+with tokens forced by the grammar. Unconstrained batches use native decoding.
+
+Use a single CUDA GPU with fixed steps and `--speculative-eagle-topk 1`.
+The verification width includes the root, so three draft steps use four slots.
+
 ## Ngram Speculative Decoding
 
 SGLang also supports **ngram-based speculative decoding** (no separate draft model). It retrieves draft tokens from an ngram cache built from previously generated tokens, and then verifies them with the target model.
