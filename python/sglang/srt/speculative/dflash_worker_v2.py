@@ -4089,19 +4089,19 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         gaad_lens = None
         host_tree = None
-        if (
-            batch.has_grammar
-            and get_spec().speculative_gaad
-            and batch.sampling_info.facts.all_greedy
-        ):
-            from sglang.srt.speculative.gaad_adapter import merge_block_drafts
-
-            # Resolve the last step after launching the draft, before reading the matcher.
-            barrier = self.target_worker.sampling_barrier
-            pending = barrier(include_grammar=True) if barrier is not None else None
-            draft_tokens, gaad_lens, host_tree = merge_block_drafts(
-                batch, draft_tokens, pending=pending
+        if batch.has_grammar and get_spec().speculative_gaad:
+            from sglang.srt.speculative.gaad_adapter import (
+                can_plan_model_batch,
+                merge_block_drafts,
             )
+
+            if can_plan_model_batch(batch):
+                # Advance the matcher before planning the model prefix.
+                barrier = self.target_worker.sampling_barrier
+                pending = barrier(include_grammar=True) if barrier is not None else None
+                draft_tokens, gaad_lens, host_tree = merge_block_drafts(
+                    batch, draft_tokens, pending=pending
+                )
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens, positions=positions_2d)
