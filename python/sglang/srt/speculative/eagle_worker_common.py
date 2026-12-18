@@ -23,7 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import get_parallel, get_spec, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -446,6 +446,7 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    use_gaad: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
@@ -460,6 +461,34 @@ def build_eagle_verify_input(
             num_draft_tokens,
             device,
         )
+
+    # For top-k 1 the parent and score indices are constant. Keep the physical
+    # window and KV allocation intact when replacing the target-vocabulary IDs.
+    staged = None
+    host_tree = None
+    if use_gaad and batch.has_grammar:
+        from sglang.srt.speculative.gaad_adapter import (
+            can_plan_model_batch,
+            plan_model_batch,
+        )
+
+        if can_plan_model_batch(batch, topk=topk):
+            pending = None
+            if target_worker.sampling_barrier is not None:
+                # Resolve the previous grammar step before validating the model
+                # prefix. Pending output IDs already consume the generation budget.
+                pending = target_worker.sampling_barrier(include_grammar=True)
+            plan = plan_model_batch(
+                batch, draft_tokens, topk=topk, width=num_draft_tokens, pending=pending
+            )
+            if plan is not None:
+                staged = plan.stage(
+                    device=draft_tokens.device, dtype=draft_tokens.dtype
+                )
+                if not pending:
+                    host_tree = plan.host_tree(batch)
+                draft_tokens = staged.tokens
+                draft_probs = None
 
     # Write straight into the backend's buffer when it owns one and this batch
     # fits; an eager batch past the captured max_bs falls back to allocating.
@@ -526,6 +555,8 @@ def build_eagle_verify_input(
         retrieve_next_sibling,
         draft_tokens,
     ) = tree_outputs
+    if staged is not None:
+        staged.limit_children(retrieve_next_token)
 
     return EagleVerifyInput(
         draft_token=draft_tokens,
@@ -544,6 +575,7 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+        host_tree=host_tree,
     )
 
 
@@ -743,15 +775,13 @@ def run_eagle_verify(
         )
 
     # Must stay ahead of the target verify launch below.
-    host_tree = (
-        HostVerifyTree.from_device(
+    host_tree = verify_input.host_tree if verify.needs_host_tree else None
+    if verify.needs_host_tree and host_tree is None:
+        host_tree = HostVerifyTree.from_device(
             verify_input.retrieve_next_token,
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if verify.needs_host_tree
-        else None
-    )
 
     # Run target verify batch in the main compute stream (GPU compute).
     # Metadata init is skipped iff cuda-graph already ran load_batch —
@@ -834,6 +864,18 @@ def run_eagle_verify(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
     )
+    if (
+        _is_npu
+        and get_spec().speculative_gaad
+        and batch.has_grammar
+        and not batch.forward_mode.is_idle()
+        and batch.sampling_info.facts.all_greedy
+    ):
+        group = get_parallel().tp_group
+        if group.world_size == 2:
+            from sglang.srt.speculative.gaad_tp import check_tp_verify
+
+            check_tp_verify(verify_input, accept, group)
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,
