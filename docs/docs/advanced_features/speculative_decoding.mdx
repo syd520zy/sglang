@@ -570,6 +570,10 @@ print(response.choices[0].message.content)
 
 ## DFlash Decoding
 
+For greedy DFlash decoding with XGrammar on a single CUDA GPU, add `--speculative-gaad`
+to the native launch. Set `SGLANG_RAGGED_VERIFY_MODE=static` and keep the draft model's
+block size. DP attention is unsupported in this mode.
+
 SGLang also supports **DFLASH** speculative decoding using a dedicated draft model checkpoint. Compared with EAGLE-style tree verification, DFLASH verifies a linear draft block and is configured around a block size / draft window. This path is useful when the target model has a matching DFlash draft checkpoint, such as `meta-llama/Llama-3.1-8B-Instruct` with `z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat`.
 
 Relevant parameters:

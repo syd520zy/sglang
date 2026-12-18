@@ -419,6 +419,7 @@ def _validate_combined_gaad(cfg) -> None:
             )
 
 
+@_supports_combined_gaad("DFLASH", "cuda")
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
