@@ -45,7 +45,16 @@ class DraftBatch(msgspec.Struct, frozen=True):
             tokens[i, 1 : n + 1] = row.tokens
         return HostVerifyTree.from_host(*self._links(), torch.from_numpy(tokens))
 
-    def stage(self, *, device: torch.device, pad_token: int = 0) -> DeviceDraft:
+    def stage(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.int64,
+        pad_token: int = 0,
+    ) -> DeviceDraft:
+        """Pack IDs in the worker's dtype and keep verification lengths int32."""
+        if dtype not in (torch.int32, torch.int64):
+            raise ValueError("Draft token IDs require int32 or int64")
         if not 0 <= pad_token < self.target_vocab_size:
             raise ValueError("Padding must be a legal embedding index")
         if device.type in ("cpu", "cuda"):
@@ -54,7 +63,8 @@ class DraftBatch(msgspec.Struct, frozen=True):
             bs, steps = len(self.rows), self.width - 1
             size = bs * steps
             pin = is_pin_memory_available(device)
-            host = torch.empty(size + (bs + 1) // 2, dtype=torch.int64, pin_memory=pin)
+            length_slots = bs if dtype == torch.int32 else (bs + 1) // 2
+            host = torch.empty(size + length_slots, dtype=dtype, pin_memory=pin)
             array = host.numpy()
             ids = array[:size].reshape(bs, steps)
             ids.fill(pad_token)
@@ -75,7 +85,7 @@ class DraftBatch(msgspec.Struct, frozen=True):
             for row, length in zip(self.rows, lengths, strict=True)
         ]
         return DeviceDraft(
-            tokens=async_h2d(padded, dtype=torch.int64, device=device),
+            tokens=async_h2d(padded, dtype=dtype, device=device),
             valid_lens=async_h2d(lengths, dtype=torch.int32, device=device),
         )
 
@@ -89,6 +99,18 @@ class DeviceDraft(msgspec.Struct, frozen=True):
     def limit_children(self, children: torch.Tensor) -> None:
         # A padding ID may equal the next target token. Make it unreachable.
         children.masked_fill_(children > self.valid_lens[:, None], -1)
+
+
+def can_plan_model_batch(batch: ScheduleBatch, *, topk: int = 1) -> bool:
+    """Check the current grammar state before waiting for an overlap step.
+
+    This is a preflight check only. The barrier may advance the matchers, so
+    plan_model_batch checks eligibility again before copying any draft IDs.
+    """
+    info = batch.sampling_info
+    if topk != 1 or info is None or not info.facts.all_greedy or not info.grammars:
+        return False
+    return any(g is not None and g.can_plan_draft() for g in info.grammars)
 
 
 def plan_model_batch(
@@ -105,12 +127,10 @@ def plan_model_batch(
     the grammar via sampling_barrier(include_grammar=True) and pass its result
     as pending. None at batch level leaves the worker's native path intact.
     """
+    if not can_plan_model_batch(batch, topk=topk):
+        return None
     info = batch.sampling_info
     grammars = info.grammars
-    if topk != 1 or not info.facts.all_greedy or not grammars:
-        return None
-    if not any(g is not None and g.can_plan_draft() for g in grammars):
-        return None
     if draft_tokens.ndim != 2 or draft_tokens.dtype not in (torch.int32, torch.int64):
         raise ValueError("Expected a matrix of target token IDs")
     bs, steps = draft_tokens.shape
@@ -124,12 +144,17 @@ def plan_model_batch(
         budget = req.sampling_params.max_new_tokens - len(req.output_ids)
         # Launch counts the current step. Older steps need a resolved budget.
         if req.inflight_steps > 1 and (pending is None or req not in pending):
-            return None
-        if pending is not None:
+            budget = 0
+        elif pending is not None:
             budget -= len(pending.get(req, ()))
-        if budget <= 0:
-            return None
-        remaining.append(budget)
+        remaining.append(max(0, budget))
+
+    # A plain row alone cannot benefit from a trip to the host.
+    if not all(remaining) and not any(
+        budget and grammar is not None and grammar.can_plan_draft()
+        for budget, grammar in zip(remaining, grammars, strict=True)
+    ):
+        return None
 
     # One transfer for the batch. Wait for this copy, not the entire device.
     host = async_d2h(draft_tokens)
@@ -140,6 +165,11 @@ def plan_model_batch(
 
     rows = []
     for draft, grammar, budget in zip(host.tolist(), grammars, remaining, strict=True):
+        if not budget:
+            # Keep this row at the root without reading a stale matcher or
+            # extending an exhausted request. Other rows can still speculate.
+            rows.append(GrammarDraft((), 0))
+            continue
         row = None
         if grammar is not None:
             row = grammar.plan_draft(
@@ -150,10 +180,13 @@ def plan_model_batch(
             )
         # None preserves the model chain. An empty plan verifies only the root.
         if row is None:
-            prefix = tuple(draft[: budget - 1])
-            if any(not 0 <= t < info.vocab_size for t in prefix):
-                raise ValueError("Model draft outside the target vocabulary")
-            row = GrammarDraft(prefix, len(prefix))
+            # As in the grammar planner, later predictions depend on every
+            # preceding ID. Never resume the model chain after an invalid ID.
+            limit = min(len(draft), budget - 1)
+            n = 0
+            while n < limit and 0 <= draft[n] < info.vocab_size:
+                n += 1
+            row = GrammarDraft(tuple(draft[:n]), n)
         rows.append(row)
     return DraftBatch(tuple(rows), width, info.vocab_size)
 
@@ -170,8 +203,8 @@ def merge_block_drafts(
     )
     if plan is None:
         return tokens, None, None
-    staged = plan.stage(device=tokens.device)
-    merged = torch.cat((tokens[:, :1], staged.tokens.to(tokens.dtype)), dim=1)
+    staged = plan.stage(device=tokens.device, dtype=tokens.dtype)
+    merged = torch.cat((tokens[:, :1], staged.tokens), dim=1)
     # The worker's root can be newer than req.output_ids under overlap.
     tree = HostVerifyTree.from_device(*plan._links(), merged)
     return merged, staged.valid_lens + 1, tree
