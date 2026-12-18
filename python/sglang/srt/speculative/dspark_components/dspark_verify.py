@@ -184,6 +184,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        cutoff_verify_lens: Optional[torch.Tensor] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -204,6 +205,7 @@ class TargetVerifyExecutor:
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             cutoff_layout=layout,
+            cutoff_verify_lens=cutoff_verify_lens,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
         )
@@ -1192,11 +1194,14 @@ def accept_draft_tokens(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
-    cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
+    if cutoff_layout is not None:
+        assert cutoff_verify_lens is None
+        cutoff_verify_lens = cutoff_layout.verify_lens
     if sampling_info.facts.all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,

@@ -361,8 +361,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
 def _validate_combined_gaad(cfg) -> None:
     """Validate the resolved model algorithm independently of standalone GAAD."""
-    if cfg.speculative_algorithm not in ("EAGLE", "DFLASH"):
-        raise ValueError("--speculative-gaad requires NEXTN/EAGLE or DFLASH.")
+    if cfg.speculative_algorithm not in ("EAGLE", "DFLASH", "DSPARK"):
+        raise ValueError("--speculative-gaad requires NEXTN/EAGLE or DFLASH or DSPARK.")
     if cfg.device != "cuda" or get_platform().is_hip:
         raise ValueError("--speculative-gaad requires CUDA.")
     if cfg.grammar_backend not in (None, "xgrammar"):

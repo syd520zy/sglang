@@ -243,5 +243,49 @@ class TestDFlashGaaDArgs(CustomTestCase):
             self.resolve(speculative_draft_model_path=None)
 
 
+class TestDSparkGaaDArgs(CustomTestCase):
+    def resolve(self, **overrides):
+        settings = dict(
+            model_path="dummy",
+            device="cuda",
+            speculative_algorithm="DSPARK",
+            speculative_gaad=True,
+            speculative_dspark_block_size=7,
+            speculative_draft_attention_backend="triton",
+        )
+        args = ServerArgs(**(settings | overrides))
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+        )
+        handle_speculative_decoding(args)
+        return resolved_view(args)
+
+    def test_model_verify_width_includes_root(self):
+        self.enterContext(
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_config.load_dspark_hf_config",
+                return_value=SimpleNamespace(architectures=[]),
+            )
+        )
+        self.enterContext(
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                return_value=None,
+            )
+        )
+        self.enterContext(envs.SGLANG_RAGGED_VERIFY_MODE.override("static"))
+        cfg = self.resolve(speculative_draft_model_path="draft")
+        self.assertEqual(cfg.speculative_algorithm, "DSPARK")
+        self.assertEqual(cfg.speculative_num_draft_tokens, 8)
+        self.assertTrue(cfg.speculative_gaad)
+
+    def test_reject_ragged_verify(self):
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            self.assertRaisesRegex(ValueError, "RAGGED_VERIFY_MODE=static"),
+        ):
+            self.resolve(speculative_draft_model_path=None)
+
+
 if __name__ == "__main__":
     unittest.main()
