@@ -364,8 +364,6 @@ def _validate_combined_gaad(cfg) -> None:
     if cfg.speculative_algorithm not in ("EAGLE", "DFLASH", "DSPARK"):
         raise ValueError("--speculative-gaad requires NEXTN/EAGLE or DFLASH or DSPARK.")
     ascend = cfg.device == "npu"
-    if ascend and cfg.speculative_algorithm not in ("EAGLE", "DFLASH"):
-        raise ValueError("--speculative-gaad does not support this algorithm on NPU.")
     if not ascend and (cfg.device != "cuda" or get_platform().is_hip):
         raise ValueError("--speculative-gaad requires CUDA or NPU.")
     if cfg.grammar_backend not in (None, "xgrammar"):
