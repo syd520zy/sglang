@@ -466,23 +466,29 @@ def build_eagle_verify_input(
     # window and KV allocation intact when replacing the target-vocabulary IDs.
     staged = None
     host_tree = None
-    if use_gaad and batch.has_grammar and batch.sampling_info.facts.all_greedy:
-        from sglang.srt.speculative.gaad_adapter import plan_model_batch
-
-        pending = None
-        if target_worker.sampling_barrier is not None:
-            # Resolve the previous grammar step before validating the model
-            # prefix. Pending output IDs already consume the generation budget.
-            pending = target_worker.sampling_barrier(include_grammar=True)
-        plan = plan_model_batch(
-            batch, draft_tokens, topk=topk, width=num_draft_tokens, pending=pending
+    if use_gaad and batch.has_grammar:
+        from sglang.srt.speculative.gaad_adapter import (
+            can_plan_model_batch,
+            plan_model_batch,
         )
-        if plan is not None:
-            staged = plan.stage(device=draft_tokens.device)
-            if not pending:
-                host_tree = plan.host_tree(batch)
-            draft_tokens = staged.tokens
-            draft_probs = None
+
+        if can_plan_model_batch(batch, topk=topk):
+            pending = None
+            if target_worker.sampling_barrier is not None:
+                # Resolve the previous grammar step before validating the model
+                # prefix. Pending output IDs already consume the generation budget.
+                pending = target_worker.sampling_barrier(include_grammar=True)
+            plan = plan_model_batch(
+                batch, draft_tokens, topk=topk, width=num_draft_tokens, pending=pending
+            )
+            if plan is not None:
+                staged = plan.stage(
+                    device=draft_tokens.device, dtype=draft_tokens.dtype
+                )
+                if not pending:
+                    host_tree = plan.host_tree(batch)
+                draft_tokens = staged.tokens
+                draft_probs = None
 
     # Write straight into the backend's buffer when it owns one and this batch
     # fits; an eager batch past the captured max_bs falls back to allocating.
