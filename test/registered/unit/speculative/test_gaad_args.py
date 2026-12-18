@@ -135,16 +135,19 @@ class TestMTPGaaDArgs(CustomTestCase):
         return resolved_view(args)
 
     def test_model_verify_width_includes_root(self):
-        cfg = self.resolve()
-        self.assertEqual(cfg.speculative_algorithm, "EAGLE")
-        self.assertEqual(cfg.speculative_num_draft_tokens, 4)
-        self.assertTrue(cfg.speculative_gaad)
+        for device, tp in (("cuda", 1), ("npu", 1), ("npu", 2)):
+            with self.subTest(device=device, tp=tp):
+                cfg = self.resolve(device=device, tp_size=tp)
+                self.assertEqual(cfg.speculative_algorithm, "EAGLE")
+                self.assertEqual(cfg.speculative_num_draft_tokens, 4)
+                self.assertTrue(cfg.speculative_gaad)
 
     def test_incompatible_options(self):
         for options in (
             dict(speculative_algorithm=None),
             dict(speculative_algorithm="GAAD"),
             dict(device="cpu"),
+            dict(device="npu", tp_size=4),
             dict(tp_size=2),
             dict(grammar_backend="outlines"),
             dict(speculative_use_rejection_sampling=True),

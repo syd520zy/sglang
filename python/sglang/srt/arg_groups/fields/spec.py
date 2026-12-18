@@ -124,7 +124,9 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_gaad: A[
         bool,
-        Arg(help="Extend greedy model drafts with XGrammar on a single CUDA GPU."),
+        Arg(
+            help="Extend greedy model drafts with XGrammar on CUDA TP1 or Ascend TP1/TP2."
+        ),
     ] = False
     speculative_use_block_verification: A[
         bool,
