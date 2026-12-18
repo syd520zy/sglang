@@ -931,6 +931,7 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
         )
 
 
+@_supports_combined_gaad("DSPARK", "cuda", "npu")
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")

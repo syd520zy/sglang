@@ -215,6 +215,38 @@ class TestCombinedGaaD(CustomTestCase):
         with self.assertRaises(ValueError):
             plan.stage(device=CPU, pad_token=len(VOCAB))
 
+    def test_dspark_greedy_does_not_accept_matching_padding(self):
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            accept_draft_tokens,
+        )
+
+        batch = batch_for(self.grammar(), self.grammar())
+        first, second = batch.reqs
+        for req in batch.reqs:
+            req.inflight_steps = 2
+            req.sampling_params.max_new_tokens = 5
+        merged, cutoff, _ = merge_block_drafts(
+            batch,
+            torch.tensor([list(b"zxcd")] * 2),
+            pending={second: [ord("z")], first: [10, 11, ord("z")]},
+        )
+        # Predict every padded token correctly. The unbounded path would accept all three.
+        predictions = merged.roll(-1, 1).reshape(-1, 1)
+        logits = torch.zeros(8, len(VOCAB)).scatter_(1, predictions, 1.0)
+        correct, bonus, trimmed = accept_draft_tokens(
+            candidates=merged,
+            target_logits=logits,
+            draft_block=NS(greedy_mask=None),
+            sampling_info=batch.sampling_info,
+            draft_input=None,
+            gamma=3,
+            verify_num_draft_tokens=4,
+            cutoff_verify_lens=cutoff,
+        )
+        self.assertEqual(correct.tolist(), [0, 2])
+        self.assertEqual(bonus.tolist(), [0, 0])
+        self.assertEqual(trimmed.tolist(), [3, 1])
+
     def test_block_cutoff_includes_device_root(self):
         batch = batch_for(self.grammar(), None)
         ids = torch.tensor([[42, 1, 2], [43, 3, 4]], dtype=torch.int32)

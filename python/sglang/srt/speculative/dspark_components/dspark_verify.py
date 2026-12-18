@@ -43,6 +43,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -184,6 +185,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        cutoff_verify_lens: Optional[torch.Tensor] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -204,9 +206,27 @@ class TargetVerifyExecutor:
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             cutoff_layout=layout,
+            cutoff_verify_lens=cutoff_verify_lens,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
         )
+        if (
+            _is_npu
+            and get_spec().speculative_gaad
+            and sampling_info.facts.grammar
+            and sampling_info.facts.all_greedy
+            and get_parallel().tp_group.world_size == 2
+        ):
+            from sglang.srt.speculative.gaad_tp import check_tp_block_verify
+
+            # Finalization may broadcast the result. Compare the local decisions first.
+            check_tp_block_verify(
+                verify_ids_2d,
+                cutoff_verify_lens,
+                correct_len,
+                bonus,
+                get_parallel().tp_group,
+            )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
@@ -1192,11 +1212,14 @@ def accept_draft_tokens(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
-    cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
+    if cutoff_layout is not None:
+        assert cutoff_verify_lens is None
+        cutoff_verify_lens = cutoff_layout.verify_lens
     if sampling_info.facts.all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,
