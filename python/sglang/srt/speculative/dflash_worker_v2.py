@@ -3253,6 +3253,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        check_gaad_tp: bool = False,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3315,7 +3316,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            # Compare independent decisions before a broadcast can hide drift.
+            if not check_gaad_tp:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if cutoff_verify_lens is not None:
                 num_correct_drafts, bonus_tokens, cap_trim_lens = AcceptGreedy.execute(
                     candidates=candidates,
@@ -3363,6 +3366,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                         candidates=candidates,
                         target_predict=target_predict,
                     )
+                )
+            if check_gaad_tp:
+                from sglang.srt.speculative.gaad_tp import check_tp_block_verify
+
+                check_tp_block_verify(
+                    candidates,
+                    cutoff_verify_lens,
+                    num_correct_drafts,
+                    bonus_tokens,
+                    get_parallel().tp_group,
                 )
         if accept_tokens is None:
             if self._use_triton_accept_bonus:
@@ -4087,13 +4100,28 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        gaad_lens = None
+        host_tree = None
+        if batch.has_grammar and get_spec().speculative_gaad:
+            from sglang.srt.speculative.gaad_adapter import (
+                can_plan_model_batch,
+                merge_block_drafts,
+            )
+
+            if can_plan_model_batch(batch):
+                # Advance the matcher before planning the model prefix.
+                barrier = self.target_worker.sampling_barrier
+                pending = barrier(include_grammar=True) if barrier is not None else None
+                draft_tokens, gaad_lens, host_tree = merge_block_drafts(
+                    batch, draft_tokens, pending=pending
+                )
+
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens, positions=positions_2d)
         )
         # Must stay ahead of the target verify launch below.
-        host_tree = (
-            HostVerifyTree.from_block(draft_tokens) if verify.needs_host_tree else None
-        )
+        if verify.needs_host_tree and host_tree is None:
+            host_tree = HostVerifyTree.from_block(draft_tokens)
 
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
@@ -4229,7 +4257,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            cutoff_verify_lens=gaad_lens if layout is None else layout.verify_lens,
+            check_gaad_tp=(
+                _is_npu
+                and get_spec().speculative_gaad
+                and batch.has_grammar
+                and batch.sampling_info.facts.all_greedy
+                and get_parallel().tp_group.world_size == 2
+            ),
             sparse_support=sparse_support,
         )
         accept = verify.commit(accept, logits_output=logits_output)
