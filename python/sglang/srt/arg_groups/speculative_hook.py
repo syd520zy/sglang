@@ -361,8 +361,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
 def _validate_combined_gaad(cfg) -> None:
     """Validate the resolved model algorithm independently of standalone GAAD."""
-    if cfg.speculative_algorithm != "EAGLE":
-        raise ValueError("--speculative-gaad requires NEXTN/EAGLE.")
+    if cfg.speculative_algorithm not in ("EAGLE", "DFLASH"):
+        raise ValueError("--speculative-gaad requires NEXTN/EAGLE or DFLASH.")
     if cfg.device != "cuda" or get_platform().is_hip:
         raise ValueError("--speculative-gaad requires CUDA.")
     if cfg.grammar_backend not in (None, "xgrammar"):
@@ -389,6 +389,17 @@ def _validate_combined_gaad(cfg) -> None:
             "--speculative-gaad requires fixed steps and greedy verification "
             "without simulated acceptance."
         )
+
+    if cfg.speculative_algorithm != "EAGLE":
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            raise ValueError(
+                "--speculative-gaad requires SGLANG_RAGGED_VERIFY_MODE=static."
+            )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

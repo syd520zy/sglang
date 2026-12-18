@@ -1023,6 +1023,8 @@ with tokens forced by the grammar. Unconstrained batches use native decoding.
 
 Use a single CUDA GPU with fixed steps and `--speculative-eagle-topk 1`.
 The verification width includes the root, so three draft steps use four slots.
+For DFlash, add the same flag to the native launch and set
+`SGLANG_RAGGED_VERIFY_MODE=static`. Keep the model-specific block size.
 
 ## Ngram Speculative Decoding
 

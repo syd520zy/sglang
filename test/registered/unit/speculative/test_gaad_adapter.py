@@ -328,6 +328,42 @@ class TestCombinedGaaD(CustomTestCase):
                     )
                     self.assertIsNone(verify.host_tree)
 
+    def test_dflash_greedy_does_not_accept_matching_padding(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        batch = batch_for(self.grammar(), self.grammar())
+        first, second = batch.reqs
+        for req in batch.reqs:
+            req.inflight_steps = 2
+            req.sampling_params.max_new_tokens = 5
+        merged, cutoff, _ = merge_block_drafts(
+            batch,
+            torch.tensor([list(b"zxcd")] * 2),
+            pending={second: [ord("z")], first: [10, 11, ord("z")]},
+        )
+        # Predict every padded token correctly. The unbounded path would accept all three.
+        predictions = merged.roll(-1, 1).reshape(-1, 1)
+        logits = torch.zeros(8, len(VOCAB)).scatter_(1, predictions, 1.0)
+        worker = NS(
+            _selector_sample=None,
+            _use_triton_accept_bonus=False,
+            block_size=4,
+            _tp_sync=NS(sync=lambda *args: None),
+        )
+        result = DFlashWorkerV2._accept_block(
+            worker,
+            candidates=merged,
+            next_token_logits=logits,
+            sampling_info=batch.sampling_info,
+            draft_input=None,
+            prefix_lens=torch.tensor([1, 1]),
+            bs=2,
+            cutoff_verify_lens=cutoff,
+        )
+        self.assertEqual(result.accept_lens.tolist(), [1, 3])
+        self.assertEqual(result.new_seq_lens.tolist(), [2, 4])
+        self.assertEqual(result.bonus_tokens.tolist(), [0, 0])
+
 
 if __name__ == "__main__":
     unittest.main()
